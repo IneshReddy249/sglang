@@ -25,8 +25,11 @@ use super::wire::{
 use super::{OpenAiHeaders, OpenAiSettings, OpenAiTokenizer, Unsupported};
 use crate::py::python_json;
 use crate::think::{ReasoningDefault, ReasoningOptions, ThinkConfig, ThinkDetector, think_config};
-use crate::tool_call::{ToolCallItem, ToolDetector, tool_call_id, tool_detector};
+use crate::tool_call::{
+    ToolCallItem, ToolDetector, tool_call_id, tool_detector, tool_detector_with_prefix,
+};
 
+mod beam;
 #[cfg(feature = "render")]
 mod deepseek;
 /// Without `render` there is no recipe: requests whose output it would parse
@@ -203,7 +206,7 @@ impl ChatModel {
             self.model_type.as_deref(),
             Some("gemma4" | "gemma4_unified")
         ) || self.is_kimi_k3()
-            || reasoning_parser == Some("kimi_k3")
+            || matches!(reasoning_parser, Some("kimi_k3" | "beam"))
     }
 
     /// `_reported_prompt_tokens`: the prompt tokens left out of `usage`.
@@ -411,6 +414,7 @@ const GENERIC_ROLES: &[&str] = &[
     "function",
     "developer",
     "latest_reminder",
+    "root",
 ];
 
 /// Lower a chat body into a `/generate` body, as
@@ -422,6 +426,27 @@ pub fn lower_chat(
     settings: &OpenAiSettings,
     model: &ChatModel,
     render: impl FnOnce(&Value) -> Option<Vec<u32>>,
+    tokenizer: Option<Arc<dyn OpenAiTokenizer>>,
+) -> Result<(GenerateRequest, ChatResponder), Unsupported> {
+    lower_chat_with_prompt(
+        body,
+        headers,
+        settings,
+        model,
+        |request| render(request).map(|ids| (ids, None)),
+        tokenizer,
+    )
+}
+
+/// Like [`lower_chat`], when `render` also returns the rendered prompt text
+/// (including any continuation suffix) for prefix-aware Beam grammar and tool
+/// detector priming (`entrypoints/openai/serving_chat.py:1416, 3310`).
+pub fn lower_chat_with_prompt(
+    body: &[u8],
+    headers: &OpenAiHeaders<'_>,
+    settings: &OpenAiSettings,
+    model: &ChatModel,
+    render: impl FnOnce(&Value) -> Option<(Vec<u32>, Option<String>)>,
     tokenizer: Option<Arc<dyn OpenAiTokenizer>>,
 ) -> Result<(GenerateRequest, ChatResponder), Unsupported> {
     let original: Value =
@@ -445,8 +470,14 @@ pub fn lower_chat(
     }
     let reasoning_parser = settings.reasoning_parser.as_deref();
     let tool_call_parser = settings.tool_call_parser.as_deref();
+    let beam_tool_choice = if tool_call_parser == Some("beam") {
+        beam::parse_tool_choice(raw.get("tool_choice"))?
+    } else {
+        beam::BeamToolChoice::Auto
+    };
+    let tools = request_tools(&raw, tool_call_parser == Some("beam"), &beam_tool_choice)?;
     // recipe parses DeepSeek output from its token ids in place of both parsers.
-    let deepseek = deepseek::parsing(model, settings, &original, request_tools(&raw)?.is_some())?;
+    let deepseek = deepseek::parsing(model, settings, &original, tools.is_some())?;
     let parser = match reasoning_parser {
         Some(name) if deepseek.is_none() => {
             Some(think_config(name).ok_or(Unsupported("reasoning_parser"))?)
@@ -464,7 +495,6 @@ pub fn lower_chat(
     {
         return Err(Unsupported("tool_grammar"));
     }
-    let tools = request_tools(&raw)?;
     let tool_definitions = raw.get("tools").and_then(Value::as_array).cloned();
     let parallel_tool_calls = raw.get("parallel_tool_calls") != Some(&Value::Bool(false));
     let tool_parsing = match (tool_call_parser, &tools, &tool_definitions) {
@@ -496,7 +526,7 @@ pub fn lower_chat(
     if request.logprobs && tokenizer.is_none() {
         return Err(Unsupported("no_tokenizer"));
     }
-    let prompt_ids = render(&original).ok_or(Unsupported("render"))?;
+    let (prompt_ids, rendered_prompt) = render(&original).ok_or(Unsupported("render"))?;
 
     let kwargs = template_kwargs(
         request.chat_template_kwargs.take().unwrap_or_default(),
@@ -519,22 +549,24 @@ pub fn lower_chat(
         },
         _ => None,
     };
-    let previous_content = match request.messages.last() {
-        Some(last)
-            // Roles are compared lowercased, as Pydantic normalizes them.
-            if request.continue_final_message
-                && last["role"]
-                    .as_str()
-                    .is_some_and(|r| r.eq_ignore_ascii_case("assistant")) =>
-        {
-            // Python's reasoning parser raises on null content.
-            if last["content"].is_null() && parser.is_some() && request.separate_reasoning {
-                return Err(Unsupported("invalid_request"));
-            }
-            Some(last["content"].as_str().unwrap_or_default().to_owned())
-        }
-        _ => None,
-    };
+    let continuation_message = request.messages.last().filter(|last| {
+        // Roles are compared lowercased, as Pydantic normalizes them.
+        request.continue_final_message
+            && last["role"]
+                .as_str()
+                .is_some_and(|r| r.eq_ignore_ascii_case("assistant"))
+    });
+    if let Some(last) = continuation_message
+        && last["content"].is_null()
+        && parser.is_some()
+        && request.separate_reasoning
+    {
+        // Python's reasoning parser raises on null content.
+        return Err(Unsupported("invalid_request"));
+    }
+    let previous_content = continuation_message
+        .and_then(|last| last["content"].as_str())
+        .map(str::to_owned);
 
     let mut lowered = generate_body(
         &request, &kwargs, model, prompt_ids, thinking, headers, settings,
@@ -550,6 +582,29 @@ pub fn lower_chat(
     else {
         unreachable!("one sampling configuration")
     };
+    let beam_lowered = beam::lower(
+        beam::BeamLowerContext {
+            settings,
+            reasoning_parser,
+            tool_call_parser,
+            has_tools: tools.is_some(),
+            tool_choice: &beam_tool_choice,
+            tool_definitions: tool_definitions.as_deref(),
+            tool_parsing: tool_parsing.as_ref(),
+            parallel_tool_calls,
+            thinking,
+            continuation_message,
+            rendered_prompt,
+            no_stop_trim: request.no_stop_trim,
+            caller_stop_token_ids: request
+                .stop_token_ids
+                .as_ref()
+                .map(|l| l.items.clone())
+                .unwrap_or_default(),
+            tokenizer: tokenizer.as_ref(),
+        },
+        sampling,
+    )?;
     if let (Some((tool_parser, _)), Some(definitions)) = (&tool_parsing, &tool_definitions)
         && tool_parser == "kimi_k3"
         && [&sampling.regex, &sampling.ebnf, &sampling.json_schema]
@@ -576,6 +631,9 @@ pub fn lower_chat(
         }
         sampling.stop = Some(OneOrList::List(stops).into());
     }
+    if beam_lowered.clear_require_reasoning {
+        lowered.require_reasoning = Some(false);
+    }
     let (include_usage, continuous_usage_stats) =
         usage_flags(request.stream_options.as_ref(), settings);
     let reasoning = parser
@@ -586,8 +644,12 @@ pub fn lower_chat(
                 force_reasoning: Some(thinking),
                 stream_reasoning: request.stream_reasoning,
                 previous_content,
+                rendered_prefix: Some(beam_lowered.prompt_prefix),
                 force_nonempty_content: kwargs.get("force_nonempty_content")
                     == Some(&Value::Bool(true)),
+                beam_constrained: beam_lowered.constrained,
+                beam_json_keys: beam_lowered.json_keys,
+                beam_grammar_start: beam_lowered.grammar_start,
             },
         });
     let history_tool_calls = request
@@ -625,16 +687,18 @@ pub fn lower_chat(
         finish_reasons: Vec::new(),
         tool_detectors: HashMap::new(),
         has_tool_calls: HashSet::new(),
+        beam: beam_lowered.stream_state,
     };
     Ok((lowered, responder))
 }
 
-/// The names of the tools a request lets the model call, or `None` when
-/// `tool_choice` turns them off. Only `auto` without strict tools is served:
-/// it adds no constraint, while the others depend on the engine's xgrammar.
-fn request_tools(raw: &Map<String, Value>) -> Result<Option<Vec<String>>, Unsupported> {
+fn request_tools(
+    raw: &Map<String, Value>,
+    is_beam: bool,
+    beam_choice: &beam::BeamToolChoice,
+) -> Result<Option<Vec<String>>, Unsupported> {
     let choice = raw.get("tool_choice").filter(|c| !c.is_null());
-    if choice.is_some_and(|c| c != "auto" && c != "none")
+    if (!is_beam && choice.is_some_and(|c| c != "auto" && c != "none"))
         || raw
             .get("parallel_tool_calls")
             .is_some_and(|p| !p.is_boolean())
@@ -642,27 +706,45 @@ fn request_tools(raw: &Map<String, Value>) -> Result<Option<Vec<String>>, Unsupp
         return Err(Unsupported("tool_choice"));
     }
     let tools = match raw.get("tools") {
-        None | Some(Value::Null) => return Ok(None),
+        None | Some(Value::Null) => {
+            if is_beam {
+                beam::validate_tool_choice(beam_choice, None)?;
+            }
+            return Ok(None);
+        }
         Some(Value::Array(tools)) => tools,
         Some(_) => return Err(Unsupported("invalid_request")),
     };
     let mut names = Vec::with_capacity(tools.len());
     for tool in tools {
         let function = &tool["function"];
+        let strict_ok = if is_beam {
+            function
+                .get("strict")
+                .is_none_or(|s| s.is_boolean() || s.is_null())
+        } else {
+            function.get("strict").is_none_or(|s| s == false)
+        };
+        let params_ok = function["parameters"].is_null()
+            || (is_beam && function["parameters"].is_object())
+            || schema_is_standard(&function["parameters"]);
         let well_formed = tool.get("type").is_none_or(Value::is_string)
             && tool.get("defer_loading").is_none_or(Value::is_null)
             && function.get("defer_loading").is_none_or(Value::is_null)
-            && function.get("strict").is_none_or(|s| s == false)
+            && strict_ok
             && function
                 .get("description")
                 .is_none_or(|d| d.is_string() || d.is_null())
-            && (function["parameters"].is_null() || schema_is_standard(&function["parameters"]));
+            && params_ok;
         let (true, Some(name)) = (well_formed, function["name"].as_str()) else {
             return Err(Unsupported("tool_definition"));
         };
         names.push(name.to_owned());
     }
-    let parse = !tools.is_empty() && choice.is_none_or(|c| c == "auto");
+    if is_beam {
+        beam::validate_tool_choice(beam_choice, Some(&names))?;
+    }
+    let parse = !tools.is_empty() && !matches!(choice, Some(Value::String(s)) if s == "none");
     Ok(parse.then_some(names))
 }
 
@@ -758,8 +840,6 @@ fn valid_effort(effort: &Value) -> bool {
     }
 }
 
-/// `ChatCompletionRequest.normalize_reasoning_inputs`: lift `reasoning` into
-/// `reasoning_effort` and return the `thinking` it implies.
 fn normalize_reasoning_inputs(raw: &mut Map<String, Value>) -> Result<Option<Value>, Unsupported> {
     let mut thinking = None;
     if let Some(Value::Object(reasoning)) = raw.get("reasoning").cloned() {
@@ -796,11 +876,31 @@ fn normalize_reasoning_inputs(raw: &mut Map<String, Value>) -> Result<Option<Val
             thinking = Some(Value::Bool(true));
         }
     }
+    let mut thinking_type = None;
+    if let Some(Value::Object(thinking_cfg)) = raw.get("thinking").cloned() {
+        if let Some(effort) = thinking_cfg.get("effort").filter(|e| !e.is_null()) {
+            match effort {
+                Value::String(tier) if EFFORT_TIERS.contains(&tier.as_str()) => {
+                    raw.insert("reasoning_effort".into(), effort.clone());
+                }
+                Value::Number(n) => {
+                    raw.insert("reasoning_effort".into(), json!(n.as_f64()));
+                }
+                _ => return Err(Unsupported("invalid_request")),
+            }
+        }
+        thinking_type = thinking_cfg.get("type").filter(|t| !t.is_null()).cloned();
+    }
     if let Some(effort) = raw.get("reasoning_effort").filter(|e| !e.is_null()) {
         if effort.is_boolean() {
             return Err(Unsupported("invalid_request"));
         }
         thinking = Some(Value::Bool(effort != "none"));
+    }
+    if let Some(kind) = thinking_type {
+        thinking = Some(Value::Bool(kind != "disabled"));
+    } else if raw.get("thinking").is_some_and(Value::is_object) && thinking.is_none() {
+        thinking = Some(Value::Bool(true));
     }
     Ok(thinking)
 }
@@ -842,9 +942,19 @@ fn validate(
 }
 
 /// Whether Pydantic accepts `message` as a `ChatCompletionMessageParam` with
+/// text-only content (shared with `/v1/tokenize`, where system messages may carry tools).
+pub fn valid_chat_message(message: &Value) -> bool {
+    valid_message_inner(message, true)
+}
+
+/// Whether Pydantic accepts `message` as a `ChatCompletionMessageParam` with
 /// text-only content. The renderer drops content parts it does not know, so
 /// any other message goes to the engine, which validates it as Python does.
 fn valid_message(message: &Value) -> bool {
+    valid_message_inner(message, false)
+}
+
+fn valid_message_inner(message: &Value, allow_message_tools: bool) -> bool {
     let Some(message) = message.as_object() else {
         return false;
     };
@@ -870,9 +980,11 @@ fn valid_message(message: &Value) -> bool {
                         .as_array()
                         .is_some_and(|calls| calls.iter().all(valid_tool_call))
                 })
-                // Non-empty tools never get here.
                 && optional(message, "tools", |tools| {
-                    tools.as_array().is_some_and(Vec::is_empty)
+                    tools.as_array().is_some_and(|items| {
+                        items.is_empty()
+                            || (allow_message_tools && items.iter().all(valid_tool_definition))
+                    })
                 })
         }
         _ => false,
@@ -902,6 +1014,35 @@ fn valid_tool_call(call: &Value) -> bool {
             .is_some_and(|function| {
                 optional(function, "name", Value::is_string)
                     && optional(function, "arguments", |a| a.is_string() || a.is_object())
+            })
+}
+
+fn is_pydantic_bool(value: &Value) -> bool {
+    match value {
+        Value::Bool(_) => true,
+        Value::Number(n) => matches!(n.as_f64(), Some(0.0 | 1.0)),
+        Value::String(s) => matches!(
+            s.to_ascii_lowercase().as_str(),
+            "0" | "1" | "off" | "on" | "f" | "t" | "false" | "true" | "n" | "y" | "no" | "yes"
+        ),
+        _ => false,
+    }
+}
+
+fn valid_tool_definition(tool: &Value) -> bool {
+    let Some(tool) = tool.as_object() else {
+        return false;
+    };
+    tool.get("type").is_none_or(Value::is_string)
+        && optional(tool, "defer_loading", is_pydantic_bool)
+        && tool
+            .get("function")
+            .and_then(Value::as_object)
+            .is_some_and(|function| {
+                function.get("name").is_some_and(Value::is_string)
+                    && optional(function, "description", Value::is_string)
+                    && optional(function, "strict", is_pydantic_bool)
+                    && optional(function, "defer_loading", is_pydantic_bool)
             })
 }
 
@@ -1079,6 +1220,7 @@ pub struct ChatResponder {
     tool_detectors: HashMap<u64, Box<dyn ToolDetector>>,
     has_tool_calls: HashSet<u64>,
     finish_reasons: Vec<(u64, String, Value)>,
+    beam: beam::BeamStreamState,
 }
 
 impl ChatResponder {
@@ -1096,8 +1238,9 @@ impl ChatResponder {
             let logprobs = self.logprobs.then(|| {
                 json!({"content": self.token_logprobs(meta.output_token_logprobs.as_ref().map_or(&[], |p| &p.entries), &meta.output_top_logprobs)})
             });
-            let (reasoning, text, calls) = self.parse_output(item);
             let (mut finish_type, mut matched_stop) = finish_fields(meta.finish_reason.as_ref());
+            let (reasoning, text, calls) =
+                self.parse_output(item, finish_type.as_deref(), &matched_stop);
             let mut tool_calls = Value::Null;
             if !calls.is_empty() {
                 let calls = calls
@@ -1139,19 +1282,36 @@ impl ChatResponder {
 
     /// One choice's whole output as `(reasoning, content, tool calls)`; the
     /// text parsers' calls as `_process_tool_calls` parses them.
-    fn parse_output(&self, item: &GenerateResponse) -> (String, String, Vec<ToolCallItem>) {
+    fn parse_output(
+        &self,
+        item: &GenerateResponse,
+        finish_type: Option<&str>,
+        matched_stop: &Value,
+    ) -> (String, String, Vec<ToolCallItem>) {
         if let OutputParsing::DeepSeek(deepseek) = &self.parsing {
             return deepseek.unary(item);
         }
         let (reasoning_config, tools) = self.parsing.text_parsers();
         let mut text = item.text.clone();
+        let tool_defs = tools.map_or(&[][..], |(_, defs)| defs.as_slice());
+        self.beam
+            .settle_unary(&mut text, finish_type, matched_stop, tool_defs);
         let mut reasoning = String::new();
+        let mut answer_opened = false;
         if let Some(config) = reasoning_config {
-            (reasoning, text) = ThinkDetector::new(config.think, &config.options).parse(&text);
+            let mut detector = ThinkDetector::new(config.think, &config.options);
+            (reasoning, text) = detector.parse(&text);
+            answer_opened = detector.answer_opened();
         }
         let mut calls = Vec::new();
-        if let Some((parser, tools)) = tools
-            && let Some(detector) = tool_detector(parser, tools)
+        if !answer_opened
+            && let Some((parser, tools)) = tools
+            && let Some(detector) = tool_detector_with_prefix(
+                parser,
+                tools,
+                self.beam.holds_calls(),
+                self.beam.prompt_prefix(),
+            )
             && detector.has_tool_call(&text)
         {
             (text, calls) = detector.parse_non_stream(&text);
@@ -1219,7 +1379,7 @@ impl ChatResponder {
                 return vec![event];
             }
             self.finish_reasons
-                .push((index, finish_type.clone(), matched_stop));
+                .push((index, finish_type.clone(), matched_stop.clone()));
         }
         if self.roles_sent.insert(index) {
             events.push(self.chunk(
@@ -1240,7 +1400,7 @@ impl ChatResponder {
             events.extend(self.token_output_chunks(index, delta, logprobs));
             return events;
         }
-        let (reasoning_config, tools) = self.parsing.text_parsers();
+        let (reasoning_config, _) = self.parsing.text_parsers();
         // `_generate_stream_content`.
         let text = content.text.as_str();
         let mut delta = match self.settings.incremental_streaming_output {
@@ -1255,6 +1415,19 @@ impl ChatResponder {
             }
         };
         let mut remaining_logprobs = logprobs;
+        let tool_defs = self
+            .parsing
+            .text_parsers()
+            .1
+            .map_or(&[][..], |(_, defs)| defs.as_slice());
+        self.beam.settle_stream(
+            index,
+            &mut delta,
+            finish_type.as_deref(),
+            &matched_stop,
+            tool_defs,
+        );
+        let mut answer_opened = false;
         if let Some(config) = reasoning_config {
             let detector = self
                 .detectors
@@ -1266,6 +1439,7 @@ impl ChatResponder {
                 reasoning.push_str(&end_reasoning);
                 normal.push_str(&end_normal);
             }
+            answer_opened = detector.answer_opened();
             delta = normal;
             if !reasoning.is_empty() {
                 let usage = self.chunk_usage(index);
@@ -1277,11 +1451,15 @@ impl ChatResponder {
                 ));
             }
         }
-        if let Some(tools) = tools {
+        let (_, tools) = self.parsing.text_parsers();
+        if let Some(tools) = tools.filter(|_| !answer_opened) {
             // `_process_tool_call_stream`, whose chunks are Pydantic models.
             let flush = finish_type.as_deref().is_some_and(|t| t != "abort");
+            let constrained = self.beam.holds_calls();
+            let prefix = self.beam.prompt_prefix();
             let detector = self.tool_detectors.entry(index).or_insert_with(|| {
-                tool_detector(&tools.0, &tools.1).expect("checked when lowering")
+                tool_detector_with_prefix(&tools.0, &tools.1, constrained, prefix)
+                    .expect("checked when lowering")
             });
             let (normal, calls) = detector.parse_stream(&delta, flush);
             let usage = self.chunk_usage(index).unwrap_or(Value::Null);
@@ -1392,7 +1570,11 @@ impl ChatResponder {
             for (index, finish_type, matched_stop) in std::mem::take(&mut self.finish_reasons) {
                 let mut chunk =
                     self.chunk_json(index, json!({"reasoning_content": null}), None, None);
-                let tool_calls = self.has_tool_calls.contains(&index);
+                let tool_calls = self.has_tool_calls.contains(&index)
+                    && !self
+                        .tool_detectors
+                        .get(&index)
+                        .is_some_and(|d| d.has_incomplete_calls());
                 chunk["choices"][0]["finish_reason"] = if finish_type == "stop" && tool_calls {
                     "tool_calls".into()
                 } else {
