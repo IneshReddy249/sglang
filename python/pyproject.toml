@@ -57,6 +57,7 @@ dependencies = [
   "nvidia-cutlass-dsl[cu13]==4.8.0",
   "nvidia-mathdx==25.6.0",
   "nvidia-ml-py",
+  "nvidia-nvimgcodec-cu13==0.10.1.12 ; sys_platform == 'linux'",  # nvJPEG decode with PIL-like chroma upsampling.
   "nvshmem4py-cu13",
   "openai==2.8.0",
   "openai-harmony==0.0.4",
