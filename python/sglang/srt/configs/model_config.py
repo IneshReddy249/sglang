@@ -1249,10 +1249,12 @@ class ModelConfig:
             quantize_and_serve=cfg.quantize_and_serve,
             override_config_file=override_config_file,
             is_multi_layer_eagle=cfg.enable_multi_layer_eagle,
-            # Adaptive dispatch encodes some requests locally, so keeps the encoder.
+            # Adaptive dispatch encodes some requests locally, so keeps the encoder. A PD
+            # decode server never runs it, unless it may switch to prefill.
             language_only=(
                 cfg.language_only and not cfg.enable_adaptive_dispatch_to_encoder
-            ),
+            )
+            or (cfg.disaggregation_mode == "decode" and not cfg.enable_pd_role_switch),
             language_model_only=cfg.language_model_only,
             encoder_only=cfg.encoder_only,
             is_draft_model=is_draft_model,

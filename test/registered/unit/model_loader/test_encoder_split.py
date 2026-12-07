@@ -8,11 +8,14 @@ from unittest.mock import patch
 import torch
 from safetensors.torch import save_file
 from torch import nn
+from transformers import LlamaConfig
 
 import sglang.srt.model_loader.loader as loader_mod
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
+from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.model_loader.encoder_split import (
     EncoderSplit,
+    builds_encoder,
     check_built_modules,
     checkpoint_filter,
 )
@@ -21,6 +24,7 @@ from sglang.srt.model_loader.weight_utils import (
     buffered_multi_thread_safetensors_weights_iterator,
     safetensors_weights_iterator,
 )
+from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -246,6 +250,25 @@ class TestEncoderSplit(CustomTestCase):
                 self.assertFalse(any(encoder.keeps(n) for n in language))
                 lm = checkpoint_filter(cls, LANGUAGE)
                 self.assertTrue(all(lm.keeps(n) for n in language))
+
+    def test_pd_decode_builds_no_encoder(self):
+        LlamaConfig(
+            architectures=["LlamaForCausalLM"],
+            hidden_size=16,
+            intermediate_size=32,
+            num_attention_heads=2,
+            num_hidden_layers=2,
+            vocab_size=128,
+        ).save_pretrained(self.path)
+        for args, builds in (
+            ({"disaggregation_mode": "prefill"}, True),
+            ({"disaggregation_mode": "decode"}, False),
+            ({"disaggregation_mode": "decode", "enable_pd_role_switch": True}, True),
+        ):
+            with self.subTest(**args):
+                server_args = ServerArgs(model_path=self.path, **args)
+                config = ModelConfig.from_server_args(server_args).hf_config
+                self.assertEqual(builds_encoder(config), builds)
 
 
 if __name__ == "__main__":
