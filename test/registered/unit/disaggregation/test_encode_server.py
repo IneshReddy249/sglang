@@ -499,6 +499,27 @@ class TestEncoderMediaConfig(CustomTestCase):
             config, {"image": {"max_pixels": 200704}, "video": {"nframes": 8}}
         )
 
+    def test_qwen_videos_get_the_colocated_processor_settings(self):
+        """The Qwen video processor gets the settings and device colocated
+        serving gives it, so EPD and colocated video embeddings match."""
+        preprocessor = EncoderPreprocessor.__new__(EncoderPreprocessor)
+        preprocessor.model_type = "qwen3_vl"
+        preprocessor.vision_config = {"video": {"device": "cuda", "fps": 1.0}}
+        loaded = concurrent.futures.Future()
+        loaded.set_result(SimpleNamespace(close=Mock()))
+        preprocessor._submit_data_loading_tasks = lambda items, modalities: (
+            [loaded],
+            None,
+        )
+
+        async def preprocess(video, video_config):
+            return torch.zeros(2, 3, 28, 28), {"fps": 1.0, "frames_indices": [0, 1]}
+
+        with patch.object(encoder_preprocessor, "preprocess_video", preprocess):
+            _, kwargs = asyncio.run(preprocessor._flatten_and_load_videos(["v"]))
+        self.assertEqual(kwargs["device"], "cuda")
+        self.assertNotIn("fps", kwargs)
+
 
 def _image_request(req_id):
     return {

@@ -49,6 +49,9 @@ from sglang.srt.multimodal.processors.glm4v import (
     split_glm_video_items,
 )
 from sglang.srt.multimodal.processors.qwen_vl import preprocess_video
+from sglang.srt.multimodal.qwen_vl_media_processing import (
+    _get_processor_video_config,
+)
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_device,
@@ -175,6 +178,15 @@ class EncoderPreprocessor:
                 encoder_media_processor_config,
             )
             and get_mm().image_processor_backend != "pil"
+        )
+        # Colocated Qwen-VL serving decodes videos on the GPU and preprocesses
+        # them where its image processor runs.
+        self.decode_videos_on_device = "qwen" in self.model_type and (
+            preprocess_images_on_device(
+                self.image_processor,
+                model_preprocessor,
+                encoder_media_processor_config,
+            )
         )
         logger.info(
             "Encoder image preprocessing on %s, GPU image decode: %s",
@@ -412,7 +424,7 @@ class EncoderPreprocessor:
                     }
                 return img
             elif modality == Modality.VIDEO:
-                vid = load_video(data, use_gpu=False)
+                vid = load_video(data, use_gpu=self.decode_videos_on_device)
                 if (
                     media_metadata
                     and self.encoder_media_processor_config.preserve_media_metadata
@@ -601,13 +613,15 @@ class EncoderPreprocessor:
         try:
             video_processor_kwargs = {}
             if "qwen" in self.model_type:
+                video_config = self.vision_config.get("video", {})
                 video_processed = [
-                    await preprocess_video(
-                        video, video_config=self.vision_config.get("video", {})
-                    )
+                    await preprocess_video(video, video_config=video_config)
                     for video in video_items
                 ]
                 videos, video_metadata = map(list, zip(*video_processed))
+                video_processor_kwargs.update(
+                    _get_processor_video_config(video_config, video_metadata) or {}
+                )
                 video_processor_kwargs["do_sample_frames"] = False
                 if video_metadata:
                     video_processor_kwargs["video_metadata"] = video_metadata
