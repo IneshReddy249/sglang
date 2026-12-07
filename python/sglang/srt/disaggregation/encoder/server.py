@@ -2269,7 +2269,7 @@ class MMEncoder:
         finally:
             mm_data._mr_ptr = None
 
-    def _stage_embeddings(
+    async def _stage_embeddings(
         self,
         ctx: EncodeContext,
         requests: List[dict],
@@ -2333,8 +2333,11 @@ class MMEncoder:
 
             # transfer_sync bypasses device streams, so device writes (forward and
             # the per-request clones) must land before /send reads the buffers.
+            # Waits for this batch only, not the ones queued after it.
             if keep_on_gpu and is_epd_accelerator(mm_embedding.device):
-                current_platform.synchronize()
+                done = torch.get_device_module(mm_embedding.device).Event()
+                done.record()
+                await asyncio.get_running_loop().run_in_executor(None, done.synchronize)
             self._stage_embedding_batch(staged_embeddings)
             return results
         except BaseException:
@@ -2409,7 +2412,7 @@ class MMEncoder:
             for _ in requests:
                 self.profiler.step()
 
-            return self._stage_embeddings(
+            return await self._stage_embeddings(
                 ctx, requests, mm_embedding, keep_on_gpu=keep_on_gpu
             )
         except Exception as e:

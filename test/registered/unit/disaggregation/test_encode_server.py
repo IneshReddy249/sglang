@@ -695,6 +695,80 @@ class TestEncoderBootstrapHealthCheck(CustomTestCase):
         self.assertEqual(server.list_urls(), ["http://e1"])
 
 
+class TestMooncakeStagingWait(CustomTestCase):
+    def test_staging_waits_for_the_device_off_the_event_loop(self):
+        """Staging GPU-resident (Mooncake) embeddings waits for the batch's device
+        writes on a worker thread, so the event loop keeps accepting and
+        preprocessing while the device still runs this and later batches."""
+        encoder = MMEncoder.__new__(MMEncoder)
+        encoder.rank = 0
+        encoder.engine = Mock()
+        encoder._stage_embedding_batch = Mock()
+        grids = torch.tensor([[1, 2, 2]])
+        ctx = EncodeContext(
+            req_id="r",
+            modality=Modality.IMAGE,
+            preprocess_result=EncoderPreprocessResult(
+                mm_inputs={}, grid_thw=grids, token_counts=[4]
+            ),
+            get_feature_fn=None,
+            mm_feature=None,
+            num_items=1,
+            items_per_req=[1],
+            aux_data={},
+            str_mm_hashes=None,
+            use_global_cache=False,
+            is_health_check=False,
+        )
+
+        def busy_device():
+            time.sleep(1)
+
+        class BusyEvent:
+            def record(self):
+                pass
+
+            def synchronize(self):
+                busy_device()
+
+        async def run():
+            ticks = 0
+
+            async def ticker():
+                nonlocal ticks
+                while True:
+                    ticks += 1
+                    await asyncio.sleep(0.01)
+
+            task = asyncio.create_task(ticker())
+            with (
+                patch.object(encoder_server, "is_epd_accelerator", return_value=True),
+                patch.object(
+                    encoder_server.current_platform,
+                    "synchronize",
+                    side_effect=busy_device,
+                ),
+                patch.object(
+                    torch,
+                    "get_device_module",
+                    return_value=SimpleNamespace(Event=BusyEvent),
+                ),
+            ):
+                results = await encoder._stage_embeddings(
+                    ctx,
+                    [{"req_id": "r", "num_parts": 1, "part_idx": 0}],
+                    torch.zeros(4, 2),
+                    keep_on_gpu=True,
+                )
+            task.cancel()
+            return ticks, results
+
+        ticks, results = asyncio.run(run())
+        self.assertGreater(ticks, 20)
+        self.assertEqual(results[0][:3], (32, 4, 2))
+        encoder._stage_embedding_batch.assert_called_once()
+
+
 def _image_request(req_id):
     return {
         "req_id": req_id,
