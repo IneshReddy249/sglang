@@ -305,6 +305,10 @@ Neither algorithm runs with DP-Attention; the card disables the affected chips a
 
 The TPU7x recipe serves the language model with DeepSeek Sparse Attention on the Pallas sparse MLA kernels and MTP 3/1/4 on the experimental chain speculative worker (`SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER=1`). On TPU7x, 3/1/4 decodes faster than 5/1/6 at the same accept length, because each extra draft row widens the target verify. It is sized for one request with 8K input and 1K output: `--context-length 10240`, `--max-running-requests 1`, and a 20,480-token KV pool. Raise `--context-length`, `--max-total-tokens`, `--max-running-requests` and `--max-mamba-cache-size` together for longer or concurrent requests; those settings are outside the verified command. The first start compiles every decode and prefill shape listed in `--tpu-compile-bs` and `--tpu-compile-tokens`, so it takes longer than later starts that reuse the compilation cache.
 
+### Vision encoder under tensor parallelism
+
+At TP above 1, GLM-5.3-Flash replicates its vision encoder on every rank (`--mm-enable-dp-encoder`) instead of sharding it. An [EPD](../../../docs/advanced_features/epd_disaggregation) encoder runs the tower unsharded as well, so EPD and colocated serving produce the same image embeddings. Pass `--no-mm-enable-dp-encoder` to shard it.
+
 ### Size both memory pools
 
 GLM-5.3-Flash maintains a paged KV pool for attention and a separate KDA state pool. The KDA state pool can limit concurrency before the KV pool is full. If startup reduces `max_running_requests` because of KDA state capacity, increase `--mamba-full-memory-ratio` or set `--max-mamba-cache-size` for the expected concurrency, then tune `--max-running-requests` to the workload.

@@ -12,7 +12,8 @@ from sglang.srt.arg_groups.model_override_base import (
 def _glm5_next_overrides(server_args: Any, hf_config: Any) -> dict:
     """Size the KDA state pool for multi-turn agentic traffic: a small state
     pool with lazily allocated tracking slots, leaving the rest to KV, keeps
-    the sessions' prefixes resident. Each default yields to an explicit value."""
+    the sessions' prefixes resident; replicate the vision tower under TP.
+    Each default yields to an explicit value."""
     from sglang.srt.arg_groups.overrides import supports_mamba_cache_extra_buffer
 
     cfg = resolving_view(server_args)
@@ -29,4 +30,8 @@ def _glm5_next_overrides(server_args: Any, hf_config: Any) -> dict:
         and cfg.pp_size == 1
     ):
         overrides["mamba_radix_cache_strategy"] = "extra_buffer_lazy"
+    # An EPD encoder runs the vision tower whole; sharding it across TP ranks
+    # changes its numerics, so colocated serving replicates it to match.
+    if cfg.mm_enable_dp_encoder is None and cfg.tp_size > 1:
+        overrides["mm_enable_dp_encoder"] = True
     return overrides

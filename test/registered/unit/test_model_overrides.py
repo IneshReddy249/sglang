@@ -327,6 +327,35 @@ class TestNemotronLabsDiffusionDefaults(CustomTestCase):
         self.assertEqual(declarations, [])
 
 
+class TestGlm5NextVisionDefaults(CustomTestCase):
+    @staticmethod
+    def _declared(**args):
+        from sglang.srt.arg_groups.model_overrides.glm5_next import (
+            _glm5_next_overrides,
+        )
+
+        return _glm5_next_overrides(
+            SimpleNamespace(
+                mamba_full_memory_ratio=0.5,
+                mamba_radix_cache_strategy="no_buffer",
+                **args,
+            ),
+            None,
+        )
+
+    def test_tp_serving_replicates_the_vision_tower_like_an_epd_encoder(self):
+        """GLM-5.3 at TP above 1 runs its vision tower replicated, as a TP1 EPD
+        encoder does, so EPD and colocated serving make the same embeddings; TP1
+        and an explicit choice are left alone."""
+        declared = self._declared(tp_size=2, mm_enable_dp_encoder=None)
+        self.assertIs(declared["mm_enable_dp_encoder"], True)
+        for args in (
+            {"tp_size": 1, "mm_enable_dp_encoder": None},
+            {"tp_size": 2, "mm_enable_dp_encoder": False},
+        ):
+            self.assertNotIn("mm_enable_dp_encoder", self._declared(**args))
+
+
 class TestModelOverrideRegistry(_IsolatedRegistry):
     def test_const_then_callables_in_registration_order(self):
         base_module.MODEL_OVERRIDES["FakeForCausalLM"] = {"a": 1}
