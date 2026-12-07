@@ -183,11 +183,25 @@ async fn chat_completions(
         Err(error) => return openai_error(StatusCode::BAD_REQUEST, error.to_string(), false),
     };
     let tools_enabled = !tools.is_empty() && tool_choice != DynamoToolChoice::None;
-    let bare_json_beam = state.server_args.tool_call_parser.as_deref() == Some("beam")
+    let is_beam_tools = state.server_args.tool_call_parser.as_deref() == Some("beam");
+    let json_response_format = matches!(
+        request.response_format,
+        Some(ResponseFormat::JsonObject | ResponseFormat::JsonSchema { .. })
+    );
+    if is_beam_tools
+        && json_response_format
         && matches!(
-            request.response_format,
-            Some(ResponseFormat::JsonObject | ResponseFormat::JsonSchema { .. })
+            tool_choice,
+            DynamoToolChoice::Required | DynamoToolChoice::Named(_)
+        )
+    {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "tool_choice cannot be combined with response_format",
+            false,
         );
+    }
+    let bare_json_beam = is_beam_tools && json_response_format;
     let parser = (tools_enabled && !bare_json_beam)
         .then(|| state.server_args.tool_call_parser.clone())
         .flatten();

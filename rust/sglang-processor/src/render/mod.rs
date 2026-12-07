@@ -223,6 +223,18 @@ impl ChatFormatter {
         self.render_request_with_generation_prompt(request, default_kwargs, None)
     }
 
+    /// Whether this formatter renders a Jinja chat template that honors
+    /// `add_generation_prompt`.
+    pub fn supports_add_generation_prompt(&self) -> bool {
+        !matches!(
+            self,
+            ChatFormatter::Legacy(_)
+                | ChatFormatter::DeepSeekV4(_)
+                | ChatFormatter::DeepSeekV41(_)
+                | ChatFormatter::KimiK3
+        )
+    }
+
     /// [`Self::render_request`], with an optional `add_generation_prompt`
     /// override for `/v1/tokenize`.
     pub fn render_request_with_generation_prompt(
@@ -231,6 +243,12 @@ impl ChatFormatter {
         default_kwargs: &HashMap<String, Value>,
         add_generation_prompt: Option<bool>,
     ) -> Result<(RenderedPrompt, String), TemplateError> {
+        if add_generation_prompt.is_some() && !self.supports_add_generation_prompt() {
+            return Err(TemplateError::Renderer {
+                message: "add_generation_prompt is supported only with a Jinja chat template."
+                    .into(),
+            });
+        }
         let text = |(prompt, prefix)| (RenderedPrompt::text(prompt), prefix);
         match self {
             ChatFormatter::Beam {

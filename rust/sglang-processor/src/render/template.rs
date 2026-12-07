@@ -68,6 +68,12 @@ impl ChatFormatter {
         args: &TemplateArgs,
         add_generation_prompt: Option<bool>,
     ) -> Result<(RenderedPrompt, String), TemplateError> {
+        if add_generation_prompt.is_some() && !self.supports_add_generation_prompt() {
+            return Err(TemplateError::Renderer {
+                message: "add_generation_prompt is supported only with a Jinja chat template."
+                    .into(),
+            });
+        }
         let continuing = args
             .continuing
             .clone()

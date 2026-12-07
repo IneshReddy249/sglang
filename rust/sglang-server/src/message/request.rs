@@ -669,20 +669,17 @@ impl RenderedChat {
         if let Some(ids) = &self.ids {
             return Ok(ids.iter().map(|&id| id as i32).collect());
         }
-        if self.add_special_tokens {
-            let mut ids = tokenizer.encode(self.prompt.as_str(), true)?;
-            if !self.continuation.is_empty() {
-                ids.extend(tokenizer.encode(&self.continuation, false)?);
-            }
-            return Ok(ids);
-        }
         let segments = self.prompt.encode_segments().unwrap_or_else(|| {
             vec![sglang_processor::dynamo_tokenizers::EncodeSegment::new(
                 self.prompt.as_str(),
                 true,
             )]
         });
-        tokenizer.encode_chat(&segments, &self.continuation)
+        tokenizer.encode_chat_with_special_tokens(
+            &segments,
+            &self.continuation,
+            self.add_special_tokens,
+        )
     }
 
     #[cfg(test)]

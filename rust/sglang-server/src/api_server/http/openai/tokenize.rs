@@ -130,10 +130,12 @@ async fn tokenize(
                 Some(Value::Bool(value)) => Some(value),
                 Some(_) => return invalid_body("add_generation_prompt must be a boolean."),
             };
-            let format_add_special_tokens = explicit_add_special_tokens && body.add_special_tokens;
+            let format_add_special_tokens = add_generation_prompt.is_some()
+                && explicit_add_special_tokens
+                && body.add_special_tokens;
             let chat = chat_body(messages, rest);
             // The ids chat would send, from the lowered path where chat takes it.
-            if add_generation_prompt.is_none() && !format_add_special_tokens {
+            if add_generation_prompt.is_none() {
                 let bytes = serde_json::to_vec(&chat).expect("JSON values serialize");
                 if let Some(ids) = lowered::prompt_ids(&state, bytes.into()).await {
                     return Json(one(ids)).into_response();
@@ -199,6 +201,12 @@ fn render_chat_prompt(
     let Some(formatter) = &state.chat_formatter else {
         return Err((BAD_REQUEST, "this model has no usable chat template".into()));
     };
+    if add_generation_prompt.is_some() && !formatter.supports_add_generation_prompt() {
+        return Err((
+            BAD_REQUEST,
+            "add_generation_prompt is supported only with a Jinja chat template.".into(),
+        ));
+    }
     if matches!(formatter, sglang_processor::ChatFormatter::Beam { .. }) {
         let Some(messages) = body.get("messages").and_then(Value::as_array) else {
             return Err((INVALID_BODY, "messages must be a list".into()));
