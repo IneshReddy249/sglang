@@ -18,7 +18,7 @@ use serde_json::{Map, Value, json};
 
 use super::super::auth::DeclaredRoute;
 use super::chat::{ChatBody, ChatRequest};
-use super::template::{RenderedChat, render_chat};
+use super::template::{RenderedChat, render_chat_with_generation_prompt};
 use super::{AppState, contains_media, lowered};
 use crate::api_server::core::CoreError;
 use crate::message::types::{OneOrMany, TokenIds};
@@ -107,6 +107,7 @@ async fn tokenize(
         Ok(Json(body)) => body,
         Err(rejection) => return invalid_body(rejection.body_text()),
     };
+    let explicit_add_special_tokens = body.get("add_special_tokens").is_some();
     let body: TokenizeBody = match serde_json::from_value(body) {
         Ok(body) => body,
         Err(error) => return invalid_body(error.to_string()),
@@ -121,7 +122,7 @@ async fn tokenize(
     };
     let (texts, add_special_tokens) = match (body.prompt, body.messages) {
         (Some(prompt), None) => (prompt, body.add_special_tokens),
-        // Encoded as on the chat path (Python's `add_special_tokens=False`).
+        // Encoded as on the chat path (Python's `add_special_tokens=False` unless explicitly set).
         (None, Some(messages)) => {
             let mut rest = body.rest;
             let add_generation_prompt = match rest.remove("add_generation_prompt") {
@@ -129,20 +130,25 @@ async fn tokenize(
                 Some(Value::Bool(value)) => Some(value),
                 Some(_) => return invalid_body("add_generation_prompt must be a boolean."),
             };
+            let format_add_special_tokens = explicit_add_special_tokens && body.add_special_tokens;
             let chat = chat_body(messages, rest);
             // The ids chat would send, from the lowered path where chat takes it.
-            if add_generation_prompt.is_none() {
+            if add_generation_prompt.is_none() && !format_add_special_tokens {
                 let bytes = serde_json::to_vec(&chat).expect("JSON values serialize");
                 if let Some(ids) = lowered::prompt_ids(&state, bytes.into()).await {
                     return Json(one(ids)).into_response();
                 }
             }
-            let rendered = match render_chat_prompt(&state, chat, add_generation_prompt) {
+            let mut rendered = match render_chat_prompt(&state, chat, add_generation_prompt) {
                 Ok(rendered) => rendered,
                 Err((error_type, message)) => {
                     return error_body(StatusCode::BAD_REQUEST, error_type, message);
                 }
             };
+            if format_add_special_tokens {
+                rendered.ids = None;
+                rendered.add_special_tokens = true;
+            }
             return match state.core.tokenize_chat(rendered).await {
                 Ok(tokens) => Json(one(tokens)).into_response(),
                 Err(error) => core_error(error, "tokenization"),
@@ -226,6 +232,7 @@ fn render_chat_prompt(
             prompt,
             continuation,
             ids: None,
+            add_special_tokens: false,
         });
     }
     let ChatBody {
@@ -241,11 +248,12 @@ fn render_chat_prompt(
             "image, audio, video, and file message content is not supported".into(),
         ));
     }
-    render_chat(
+    render_chat_with_generation_prompt(
         formatter,
         body,
         &request,
         &state.server_args.default_chat_template_kwargs,
+        add_generation_prompt,
     )
     .map_err(|error| (BAD_REQUEST, format!("chat template render failed: {error}")))
 }
@@ -323,10 +331,10 @@ mod tests {
                         ResponseItem::TokenIds(bos.into_iter().chain(words).collect())
                     }
                     RequestKind::Tokenize(TokenizeInput::Chat(chat)) => {
+                        let bos = chat.add_special_tokens.then_some(0);
                         let text = chat.as_ref().clone().into_text();
-                        ResponseItem::TokenIds(
-                            text.split_whitespace().map(|w| w.len() as i64).collect(),
-                        )
+                        let words = text.split_whitespace().map(|w| w.len() as i64);
+                        ResponseItem::TokenIds(bos.into_iter().chain(words).collect())
                     }
                     RequestKind::Detokenize {
                         token_ids,

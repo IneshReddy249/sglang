@@ -1224,16 +1224,125 @@ fn string_format_regex(format: &str) -> Option<&'static str> {
     }
 }
 
+fn parse_regex_hex_escape(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    digits: usize,
+) -> Option<char> {
+    let mut val = 0u32;
+    for _ in 0..digits {
+        let d = chars.next()?.to_digit(16)?;
+        val = (val << 4) | d;
+    }
+    char::from_u32(val)
+}
+
+fn decode_regex_escape(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+) -> Option<Result<char, char>> {
+    let esc = chars.next()?;
+    match esc {
+        'n' => Some(Ok('\n')),
+        'r' => Some(Ok('\r')),
+        't' => Some(Ok('\t')),
+        'f' => Some(Ok('\x0c')),
+        'v' => Some(Ok('\x0b')),
+        'a' => Some(Ok('\x07')),
+        'b' => Some(Ok('\x08')),
+        'x' => parse_regex_hex_escape(chars, 2).map(Ok),
+        'u' => parse_regex_hex_escape(chars, 4).map(Ok),
+        'U' => parse_regex_hex_escape(chars, 8).map(Ok),
+        's' | 'S' | 'd' | 'D' | 'w' | 'W' => Some(Err(esc)),
+        other => Some(Ok(other)),
+    }
+}
+
 fn regex_may_write_beam_exclude(pattern: &str) -> bool {
-    pattern.contains('<')
-        || pattern.contains('\n')
-        || pattern.contains('.')
-        || pattern.contains("[^")
-        || pattern.contains("\\n")
-        || pattern.contains("\\s")
-        || pattern.contains("\\S")
-        || pattern.contains("\\D")
-        || pattern.contains("\\W")
+    let mut chars = pattern.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '<' | '\n' | '.' => return true,
+            '\\' => match decode_regex_escape(&mut chars) {
+                Some(Ok('<' | '\n')) => return true,
+                Some(Err('s' | 'S' | 'D' | 'W')) => return true,
+                Some(Ok(_) | Err(_)) => {}
+                None => return true,
+            },
+            '[' => {
+                let negated = chars.next_if_eq(&'^').is_some();
+                let mut has_lt = false;
+                let mut has_nl = false;
+                let mut first = true;
+                let mut prev: Option<char> = None;
+                let mut closed = false;
+                while let Some(c) = chars.next() {
+                    if c == ']' && !first {
+                        closed = true;
+                        break;
+                    }
+                    first = false;
+                    if c == '-' && prev.is_some() && chars.peek().is_some_and(|&next| next != ']') {
+                        let start = prev.take().unwrap();
+                        let end = match chars.next() {
+                            Some('\\') => match decode_regex_escape(&mut chars) {
+                                Some(Ok(e)) => e,
+                                _ => return true,
+                            },
+                            Some(e) => e,
+                            None => return true,
+                        };
+                        if (start..=end).contains(&'<') {
+                            has_lt = true;
+                        }
+                        if (start..=end).contains(&'\n') {
+                            has_nl = true;
+                        }
+                        continue;
+                    }
+                    match c {
+                        '\\' => match decode_regex_escape(&mut chars) {
+                            Some(Ok(decoded)) => {
+                                has_lt |= decoded == '<';
+                                has_nl |= decoded == '\n';
+                                prev = Some(decoded);
+                            }
+                            Some(Err('s')) => {
+                                has_nl = true;
+                                prev = None;
+                            }
+                            Some(Err('S')) => {
+                                has_lt = true;
+                                prev = None;
+                            }
+                            Some(Err('D' | 'W')) => {
+                                has_lt = true;
+                                has_nl = true;
+                                prev = None;
+                            }
+                            Some(Err(_)) => prev = None,
+                            None => return true,
+                        },
+                        other => {
+                            has_lt |= other == '<';
+                            has_nl |= other == '\n';
+                            prev = Some(other);
+                        }
+                    }
+                }
+                if !closed {
+                    return true;
+                }
+                if negated {
+                    if !(has_lt && has_nl) {
+                        return true;
+                    }
+                } else if has_lt || has_nl {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn strict_string_regex(map: &Map<String, Value>, types: &[String]) -> Option<Value> {

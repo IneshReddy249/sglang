@@ -657,6 +657,7 @@ pub struct RenderedChat {
     /// The ids a formatter that encodes its own prompts returned: DeepSeek-V4
     /// and V4.1 through deepseek-recipe (`ChatFormatter::encode_request`).
     pub ids: Option<Vec<u32>>,
+    pub add_special_tokens: bool,
 }
 
 impl RenderedChat {
@@ -667,6 +668,13 @@ impl RenderedChat {
     ) -> Result<Vec<i32>, sglang_processor::ProcessorError> {
         if let Some(ids) = &self.ids {
             return Ok(ids.iter().map(|&id| id as i32).collect());
+        }
+        if self.add_special_tokens {
+            let mut ids = tokenizer.encode(self.prompt.as_str(), true)?;
+            if !self.continuation.is_empty() {
+                ids.extend(tokenizer.encode(&self.continuation, false)?);
+            }
+            return Ok(ids);
         }
         let segments = self.prompt.encode_segments().unwrap_or_else(|| {
             vec![sglang_processor::dynamo_tokenizers::EncodeSegment::new(

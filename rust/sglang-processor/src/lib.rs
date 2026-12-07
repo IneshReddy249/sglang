@@ -24,6 +24,9 @@ mod parser;
 mod py;
 #[cfg(feature = "render")]
 mod render;
+#[cfg(any(feature = "parser", feature = "openai", feature = "render"))]
+#[path = "render/models/schema_types.rs"]
+pub(crate) mod schema_types;
 #[cfg(any(feature = "parser", feature = "openai"))]
 mod think;
 #[cfg(feature = "tokenizer")]

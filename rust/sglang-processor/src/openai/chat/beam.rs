@@ -75,6 +75,7 @@ pub(super) struct BeamLowerContext<'a> {
 pub(super) struct BeamLowering {
     pub(super) clear_require_reasoning: bool,
     pub(super) constrained: bool,
+    pub(super) skip_tool_extraction: bool,
     pub(super) json_keys: HashMap<String, HashSet<String>>,
     pub(super) grammar_start: Option<BeamGrammarStart>,
     pub(super) prompt_prefix: String,
@@ -219,7 +220,13 @@ pub(super) fn lower(
     .all(|value| value.as_deref().is_none_or(str::is_empty));
     let explicit_non_parallel =
         ctx.tool_call_parser == Some("beam") && ctx.has_tools && !ctx.parallel_tool_calls;
-    if explicit_non_parallel
+    let explicit_strict_tools = ctx.tool_call_parser == Some("beam")
+        && ctx.has_tools
+        && ctx.tool_definitions.is_some_and(|defs| {
+            defs.iter()
+                .any(|def| def["function"]["strict"].as_bool() == Some(true))
+        });
+    if (explicit_non_parallel || explicit_strict_tools)
         && [
             !sampling.regex.as_deref().is_none_or(str::is_empty),
             !sampling.ebnf.as_deref().is_none_or(str::is_empty),
@@ -236,6 +243,11 @@ pub(super) fn lower(
             ctx.tool_choice,
             BeamToolChoice::Required | BeamToolChoice::Named(_)
         );
+    let json_answer = !is_forced_tool
+        && sampling
+            .json_schema
+            .as_deref()
+            .is_some_and(|s| !s.is_empty());
     if is_forced_tool {
         if !no_output_constraint {
             return Err(Unsupported("tool_choice"));
@@ -310,6 +322,7 @@ pub(super) fn lower(
     } else if ctx.tool_call_parser == Some("beam")
         && no_output_constraint
         && (explicit_non_parallel
+            || explicit_strict_tools
             || (ctx.settings.grammar_backend.as_deref() == Some("xgrammar")
                 && ctx.settings.enable_response_template_turn_grammar != Some(false)))
     {
@@ -333,6 +346,9 @@ pub(super) fn lower(
     }
 
     let constrained = tool_grammar || grammar_start == Some(BeamGrammarStart::AtAnswer);
+    let skip_tool_extraction = ctx.tool_call_parser == Some("beam")
+        && json_answer
+        && grammar_start != Some(BeamGrammarStart::AtAnswer);
     let json_keys = if constrained {
         ctx.tool_parsing
             .map(|(_, defs)| beam_json_param_keys(defs))
@@ -358,6 +374,7 @@ pub(super) fn lower(
     Ok(BeamLowering {
         clear_require_reasoning,
         constrained,
+        skip_tool_extraction,
         json_keys,
         grammar_start,
         prompt_prefix,

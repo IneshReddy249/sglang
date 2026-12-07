@@ -162,6 +162,7 @@ impl OpenAiChat {
             prompt,
             continuation,
             ids: None,
+            add_special_tokens: false,
         };
         let ids = rendered.encode(&*self.tokenizer).ok()?;
         Some((

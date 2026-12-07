@@ -183,10 +183,15 @@ async fn chat_completions(
         Err(error) => return openai_error(StatusCode::BAD_REQUEST, error.to_string(), false),
     };
     let tools_enabled = !tools.is_empty() && tool_choice != DynamoToolChoice::None;
-    let parser = tools_enabled
+    let bare_json_beam = state.server_args.tool_call_parser.as_deref() == Some("beam")
+        && matches!(
+            request.response_format,
+            Some(ResponseFormat::JsonObject | ResponseFormat::JsonSchema { .. })
+        );
+    let parser = (tools_enabled && !bare_json_beam)
         .then(|| state.server_args.tool_call_parser.clone())
         .flatten();
-    if tools_enabled && parser.is_none() {
+    if tools_enabled && !bare_json_beam && parser.is_none() {
         return openai_error(
             StatusCode::BAD_REQUEST,
             "tool calls require --tool-call-parser",

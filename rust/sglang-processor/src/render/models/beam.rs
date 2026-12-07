@@ -47,11 +47,6 @@ pub(crate) fn render(
         return Err("Request-supplied chat_template is not allowed.".into());
     }
     let mut args = template_args(&request, defaults)?;
-    if !args.contains_key("reasoning_effort")
-        && let Some(effort) = request["thinking"].get("effort").filter(|v| !v.is_null())
-    {
-        args.insert("reasoning_effort".into(), effort.clone());
-    }
     if let Some(key) = CONTEXT_TOKENS.iter().find(|key| args.contains_key(**key)) {
         return Err(RenderError::Declined(format!("chat_template_kwargs.{key}")));
     }

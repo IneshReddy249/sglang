@@ -495,9 +495,16 @@ pub fn lower_chat_with_prompt(
     {
         return Err(Unsupported("tool_grammar"));
     }
-    let tool_definitions = raw.get("tools").and_then(Value::as_array).cloned();
+    let mut tool_definitions = raw.get("tools").and_then(Value::as_array).cloned();
+    if let Some(definitions) = tool_definitions.as_mut() {
+        for tool in definitions.iter_mut() {
+            if let Some(params) = tool.pointer_mut("/function/parameters") {
+                crate::schema_types::normalize_json_schema_types(params);
+            }
+        }
+    }
     let parallel_tool_calls = raw.get("parallel_tool_calls") != Some(&Value::Bool(false));
-    let tool_parsing = match (tool_call_parser, &tools, &tool_definitions) {
+    let mut tool_parsing = match (tool_call_parser, &tools, &tool_definitions) {
         (Some(parser), Some(_), Some(definitions)) if deepseek.is_none() => {
             tool_detector(parser, definitions).ok_or(Unsupported("tool_parser"))?;
             Some((parser.to_owned(), definitions.clone()))
@@ -633,6 +640,9 @@ pub fn lower_chat_with_prompt(
     }
     if beam_lowered.clear_require_reasoning {
         lowered.require_reasoning = Some(false);
+    }
+    if beam_lowered.skip_tool_extraction {
+        tool_parsing = None;
     }
     let (include_usage, continuous_usage_stats) =
         usage_flags(request.stream_options.as_ref(), settings);
