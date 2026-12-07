@@ -33,7 +33,7 @@ When an encoder stops accepting connections, the language-only server drops it a
 
 The encoder preprocesses images where colocated serving does: on the GPU for models with a fast Hugging Face image processor, so EPD and colocated serving produce the same embeddings. Set `SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU=0` on the encoder to preprocess on the CPU.
 
-The encoder keeps `SGLANG_ENCODER_PIPELINE_DEPTH` batches in flight (default 3): it loads, decodes and preprocesses the next batch while the model forward of the last one runs on a dedicated thread.
+The encoder keeps `SGLANG_ENCODER_PIPELINE_DEPTH` batches in flight (default 3): it loads, decodes and preprocesses the next batch while the model forward of the last one runs on a dedicated thread. This holds for an encoder with `--tp` above 1, whose ranks run the batches in the same order; with `--enable-mm-global-cache`, one batch at a time looks up, encodes and stores while the next ones preprocess.
 
 ### External encoder selection
 

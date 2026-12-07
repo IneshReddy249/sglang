@@ -501,6 +501,57 @@ def _feature_rows(feature) -> torch.Tensor:
     return feature.reshape(-1, feature.shape[-1])
 
 
+class _DispatchTurn:
+    """One batch's place in rank 0's dispatch order. ``enter`` waits until every
+    earlier batch has left; ``leave`` lets the next one in, and is idempotent."""
+
+    def __init__(self, turns: Optional["DispatchTurns"], seq: Optional[int]):
+        self._turns = turns if seq is not None else None
+        self._seq = seq
+        self._entered = False
+        self._left = False
+
+    async def enter(self) -> None:
+        if self._turns is not None and not self._entered:
+            await self._turns.wait_for(self._seq)
+            self._entered = True
+
+    async def leave(self) -> None:
+        if self._turns is None or self._left:
+            return
+        await self.enter()
+        self._left = True
+        await self._turns.advance()
+
+
+class DispatchTurns:
+    """Orders the TP collective sections of overlapping batches.
+
+    Each rank preprocesses a batch on its own, then joins the others in a status
+    all-gather and the model forward. With batches overlapping, every rank must
+    issue those in the same order: rank 0 numbers its dispatches and followers
+    take the number from rank 0's message."""
+
+    def __init__(self):
+        self._issued = 0
+        self._next = 0
+        self._changed = asyncio.Condition()
+
+    def issue(self) -> int:
+        seq = self._issued
+        self._issued += 1
+        return seq
+
+    async def wait_for(self, seq: int) -> None:
+        async with self._changed:
+            await self._changed.wait_for(lambda: self._next == seq)
+
+    async def advance(self) -> None:
+        async with self._changed:
+            self._next += 1
+            self._changed.notify_all()
+
+
 def _start_host_copy(
     embedding: torch.Tensor,
 ) -> Tuple[torch.Tensor, Optional[torch.cuda.Event]]:
@@ -670,6 +721,8 @@ class MMEncoder:
         embedding_cache_size = int(os.environ.get("SGLANG_VLM_CACHE_SIZE_MB", "4096"))
         self.mm_cache = MultiModalStaticCache(embedding_cache_size * 1024 * 1024)
         self.mm_cache_lock = asyncio.Lock()
+        self.global_cache_lock = asyncio.Lock()
+        self.dispatch_turns = DispatchTurns() if get_parallel().tp_size > 1 else None
 
         self.send_timeout = envs.SGLANG_ENCODER_SEND_TIMEOUT.get()
 
@@ -1037,32 +1090,43 @@ class MMEncoder:
             for index in range(len(preprocess_result.grid_thw))
         ]
 
-    async def _forward_on_host(self, get_feature_fn, mm_items) -> torch.Tensor:
+    async def _forward_on_host(
+        self, get_feature_fn, mm_items, turn: Optional[_DispatchTurn] = None
+    ) -> torch.Tensor:
         """Forward on the forward thread; the thread only queues the copy to
-        host, so it can launch the next batch while this one finishes."""
+        host, so it can launch the next batch while this one finishes. Queued
+        forwards run in order, so ``turn`` is left once this one is queued."""
 
         def forward():
             with torch.inference_mode():
                 return _start_host_copy(_feature_rows(get_feature_fn(mm_items)))
 
         loop = asyncio.get_running_loop()
-        embedding, done = await loop.run_in_executor(
+        queued = loop.run_in_executor(
             self.forward_executor,
             functools.partial(contextvars.copy_context().run, forward),
         )
+        if turn is not None:
+            await turn.leave()
+        embedding, done = await queued
         if done is not None:
             await loop.run_in_executor(None, done.synchronize)
         return embedding
 
-    async def _forward_on_device(self, get_feature_fn, mm_items) -> torch.Tensor:
+    async def _forward_on_device(
+        self, get_feature_fn, mm_items, turn: Optional[_DispatchTurn] = None
+    ) -> torch.Tensor:
         def forward():
             with torch.inference_mode():
                 return _feature_rows(get_feature_fn(mm_items))
 
-        return await asyncio.get_running_loop().run_in_executor(
+        queued = asyncio.get_running_loop().run_in_executor(
             self.forward_executor,
             functools.partial(contextvars.copy_context().run, forward),
         )
+        if turn is not None:
+            await turn.leave()
+        return await queued
 
     async def _encode_missing(
         self,
@@ -1287,6 +1351,7 @@ class MMEncoder:
         *,
         use_global_cache: bool,
         is_health_check: bool = False,
+        turn: _DispatchTurn,
     ) -> EncodeContext:
         """Prepare one context consistently before TP ranks enter model forward."""
         ctx = None
@@ -1316,6 +1381,7 @@ class MMEncoder:
             layout_digest = _preprocess_layout_digest(ctx)
         else:
             layout_digest = (0, 0)
+        await turn.enter()
         statuses = self._sync_tp_prepare_status(
             local_error,
             error_phase=error_phase,
@@ -1780,6 +1846,7 @@ class MMEncoder:
         ctx: EncodeContext,
         *,
         keep_on_gpu: bool,
+        turn: Optional[_DispatchTurn] = None,
     ) -> torch.Tensor:
         """Compute without global cache, optionally using the prefix MM cache."""
         modality = ctx.modality
@@ -1805,7 +1872,13 @@ class MMEncoder:
                 forward = (
                     self._forward_on_device if keep_on_gpu else self._forward_on_host
                 )
-                mm_embedding = await forward(ctx.get_feature_fn, mm_items)
+                # The audio track's forward below runs on this loop, in turn.
+                with_audio = modality == Modality.VIDEO and bool(
+                    ctx.preprocess_result.mm_inputs.get("video_audio_features")
+                )
+                mm_embedding = await forward(
+                    ctx.get_feature_fn, mm_items, None if with_audio else turn
+                )
                 if encoder_metrics_collector is not None and not ctx.is_health_check:
                     encoder_metrics_collector.observe_model_forward(
                         time.perf_counter() - forward_start, modality=modality_str
@@ -1915,16 +1988,21 @@ class MMEncoder:
         ctx: EncodeContext,
         *,
         keep_on_gpu: bool,
+        turn: Optional[_DispatchTurn] = None,
     ) -> Optional[torch.Tensor]:
         """Compute one flattened request with global cache as an optional stage."""
         if ctx.use_global_cache:
-            mm_embedding = await self._compute_global_cache_embedding(
-                ctx, keep_on_gpu=keep_on_gpu
-            )
+            # Lookups, forwards and inserts of one batch stay together.
+            async with self.global_cache_lock:
+                mm_embedding = await self._compute_global_cache_embedding(
+                    ctx, keep_on_gpu=keep_on_gpu
+                )
             if mm_embedding is not None:
                 self._validate_embedding_token_count(ctx, mm_embedding)
             return mm_embedding
-        return await self._compute_direct_embedding(ctx, keep_on_gpu=keep_on_gpu)
+        return await self._compute_direct_embedding(
+            ctx, keep_on_gpu=keep_on_gpu, turn=turn
+        )
 
     @staticmethod
     def _validate_embedding_token_count(
@@ -2288,14 +2366,25 @@ class MMEncoder:
                 )
         return [(0, 0, 0, msg, code)] * len(requests)
 
+    def issue_dispatch_seq(self, message: dict) -> dict:
+        """Number a dispatch that rank 0 also sends to TP followers."""
+        if self.dispatch_turns is None:
+            return message
+        return {**message, "dispatch_seq": self.dispatch_turns.issue()}
+
     async def batch_encode(
-        self, requests: List[dict], modality: Modality
+        self,
+        requests: List[dict],
+        modality: Modality,
+        dispatch_seq: Optional[int] = None,
     ) -> List[Tuple[int, int, int, Optional[str], Optional[int]]]:
         """Encode requests through one fused pipeline; encode() is the N=1 case.
 
         Fuse-or-not is EncoderScheduler policy, not an API fork. Health probes
         bypass caches and stage on CPU so completion confirms a model forward.
+        TP ranks run ``dispatch_seq`` batches' collectives in that order.
         """
+        turn = _DispatchTurn(self.dispatch_turns, dispatch_seq)
         states = [self._acquire_encode_ref(req["req_id"]) for req in requests]
         is_health_check = all(
             is_health_check_request(req["req_id"]) for req in requests
@@ -2311,8 +2400,11 @@ class MMEncoder:
                 modality,
                 use_global_cache=use_global_cache,
                 is_health_check=is_health_check,
+                turn=turn,
             )
-            mm_embedding = await self._compute_embedding(ctx, keep_on_gpu=keep_on_gpu)
+            mm_embedding = await self._compute_embedding(
+                ctx, keep_on_gpu=keep_on_gpu, turn=turn
+            )
 
             for _ in requests:
                 self.profiler.step()
@@ -2323,11 +2415,19 @@ class MMEncoder:
         except Exception as e:
             return self._stage_errors(requests, modality, e)
         finally:
+            await turn.leave()
             for state in states:
                 await self._release_encode_ref(state)
 
     async def encode(
-        self, mm_items, modality: Modality, req_id, num_parts, part_idx, hashes=None
+        self,
+        mm_items,
+        modality: Modality,
+        req_id,
+        num_parts,
+        part_idx,
+        hashes=None,
+        dispatch_seq=None,
     ):
         """Encode one request: the batch-of-1 case of batch_encode."""
         results = await self.batch_encode(
@@ -2341,6 +2441,7 @@ class MMEncoder:
                 }
             ],
             modality,
+            dispatch_seq,
         )
         return results[0]
 
@@ -2353,6 +2454,7 @@ class MMEncoder:
             num_parts=req["num_parts"],
             part_idx=req["part_idx"],
             hashes=req.get("hashes"),
+            dispatch_seq=req.get("dispatch_seq"),
         )
 
     # For zmq_to_tokenizer zmq_to_scheduler and mooncake
@@ -2543,9 +2645,22 @@ async def run_encoder(
     server_args: ServerArgs, schedule_path, dist_init_method, rank: int
 ):
     encoder = MMEncoder(server_args, schedule_path, dist_init_method, rank)
+    # Rank 0's dispatch numbers keep overlapping batches' collectives in order.
+    slots = asyncio.Semaphore(max(1, envs.SGLANG_ENCODER_PIPELINE_DEPTH.get()))
+    tasks = set()
+
+    def done(task: asyncio.Task) -> None:
+        tasks.discard(task)
+        slots.release()
+        if not task.cancelled() and task.exception() is not None:
+            logger.error("Encoder worker request failed", exc_info=task.exception())
+
     while True:
         request = await async_sock_recv(encoder.schedule_socket)
-        await _handle_encoder_worker_request(encoder, request)
+        await slots.acquire()
+        task = asyncio.create_task(_handle_encoder_worker_request(encoder, request))
+        tasks.add(task)
+        task.add_done_callback(done)
 
 
 async def _handle_encoder_worker_request(encoder: MMEncoder, request):
@@ -2558,6 +2673,7 @@ async def _handle_encoder_worker_request(encoder: MMEncoder, request):
         await encoder.batch_encode(
             request["requests"],
             Modality.from_str(request["modality"]),
+            request.get("dispatch_seq"),
         )
     else:
         # Health-check rids need no special routing: batch_encode derives

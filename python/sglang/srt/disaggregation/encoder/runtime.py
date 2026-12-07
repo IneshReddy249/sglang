@@ -141,13 +141,6 @@ def _resolve_encoder_batch_policy(
     return max_batch_size, coalesce_same_turn
 
 
-def _encoder_pipeline_depth(encoder: "MMEncoder") -> int:
-    """The global embedding cache keeps one batch at a time."""
-    if encoder.mm_global_cache_enabled:
-        return 1
-    return envs.SGLANG_ENCODER_PIPELINE_DEPTH.get()
-
-
 # Minimal 32x32 black PNG for health check dummy encode
 MINIMUM_PNG_PICTURE_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAACXBIWXMAAA7EAAAOxAGVKw4bAAAAbUlEQVRYhe3VsQ2AMAxE0Y/lIgNQULD/OqyCMgCihCKSG4yRuKuiNH6JLsoEbMACOGBcua9HOR7Y6w6swBwMy0qLTpkeI77qdEBpBFAHBBDAGH8WrwJKI4AAegUCfAKgEgpQDvh3CR3oQCuav58qlAw73kKCSgAAAABJRU5ErkJggg=="
 
@@ -175,8 +168,8 @@ class EncoderScheduler:
         self.pending_queue: asyncio.Queue[PendingRequest] = asyncio.Queue()
         self._worker_task: Optional[asyncio.Task] = None
         # Above 1, the next batch loads and preprocesses while the last one is
-        # on the device. TP followers replay batches one at a time.
-        self.pipeline_depth = max(1, int(pipeline_depth)) if not send_sockets else 1
+        # on the device.
+        self.pipeline_depth = max(1, int(pipeline_depth))
         self._batch_slots = asyncio.Semaphore(self.pipeline_depth)
         self._batch_tasks: Set[asyncio.Task] = set()
 
@@ -334,30 +327,30 @@ class EncoderScheduler:
             # the collective broadcast and rank-0 execution under the same
             # lock, while allowing concurrent HTTP handlers to enqueue before
             # waiting on their individual futures.
-            # Overlapped batches share no collectives (no TP followers), and
-            # the forward thread keeps their device work in submission order.
+            # Overlapped batches run their TP collectives in dispatch order
+            # (batch_encode's dispatch_seq).
             async with (
                 self.encoder.encode_dispatch_lock
                 if self.pipeline_depth == 1
                 else contextlib.nullcontext()
             ):
+                message = self.encoder.issue_dispatch_seq(
+                    {
+                        "type": "batch_encode",
+                        "modality": modality.name,
+                        "requests": requests,
+                        "enter_time": start,
+                    }
+                )
                 for sock in self.send_sockets:
-                    sock_send(
-                        sock,
-                        wrap_as_pickle(
-                            {
-                                "type": "batch_encode",
-                                "modality": modality.name,
-                                "requests": requests,
-                                "enter_time": start,
-                            }
-                        ),
-                    )
+                    sock_send(sock, wrap_as_pickle(message))
 
                 logger.info(
                     f"Dispatching batch of {len(group)} {modality.name} requests"
                 )
-                results = await self.encoder.batch_encode(requests, modality)
+                results = await self.encoder.batch_encode(
+                    requests, modality, message.get("dispatch_seq")
+                )
             if len(group) > 1:
                 logger.info(
                     f"Batch of {len(group)} {modality.name} requests completed in "
@@ -422,6 +415,8 @@ class EncoderScheduler:
                     server_module.encoder_metrics_collector.observe_queue_wait(
                         max(0.0, start - p.submit_time), modality=modality_str
                     )
+                # Numbered only once it is certain to run on every rank.
+                req = self.encoder.issue_dispatch_seq(req)
                 for sock in self.send_sockets:
                     sock_send(sock, wrap_as_pickle(req))
                 result = await self.encoder.encode(
@@ -431,6 +426,7 @@ class EncoderScheduler:
                     num_parts=req["num_parts"],
                     part_idx=req["part_idx"],
                     hashes=req.get("hashes"),
+                    dispatch_seq=req.get("dispatch_seq"),
                 )
                 if not p.future.done():
                     p.future.set_result(result)
@@ -1281,6 +1277,7 @@ async def _run_dispatched_encode(
             num_parts=request["num_parts"],
             part_idx=request["part_idx"],
             hashes=request.get("hashes"),
+            dispatch_seq=request.get("dispatch_seq"),
         )
     )
     return await await_task_completion_on_cancel(
@@ -1330,6 +1327,7 @@ async def execute_encode_pipeline(
             # Locking direct dispatch together with the rank0 await keeps its
             # NCCL launch order matching the ZMQ dispatch order rank>0 sees.
             async with enc.encode_dispatch_lock:
+                request = enc.issue_dispatch_seq(request)
                 for socket in send_sockets:
                     sock_send(socket, wrap_as_pickle(request))
                 result = await _run_dispatched_encode(enc, request, modality)
@@ -1653,7 +1651,7 @@ async def run_dp_worker(
         send_sockets=[],
         max_batch_size=max_batch_size,
         coalesce_same_turn=coalesce_same_turn,
-        pipeline_depth=_encoder_pipeline_depth(enc),
+        pipeline_depth=envs.SGLANG_ENCODER_PIPELINE_DEPTH.get(),
     )
 
     ctx = zmq.asyncio.Context(2)
@@ -1854,7 +1852,7 @@ def launch_local_runtime(server_args: ServerArgs) -> EncoderRuntime:
         send_sockets,
         max_batch_size=max_batch_size,
         coalesce_same_turn=coalesce_same_turn,
-        pipeline_depth=_encoder_pipeline_depth(encoder),
+        pipeline_depth=envs.SGLANG_ENCODER_PIPELINE_DEPTH.get(),
     )
     return EncoderRuntime(
         encoder=encoder,

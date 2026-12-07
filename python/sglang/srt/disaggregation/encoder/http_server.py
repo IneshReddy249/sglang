@@ -613,6 +613,7 @@ async def health_generate():
         owns_dispatch_lock = True
         if encoder.has_pending_embeddings():
             return Response(status_code=200)
+        dummy_request = encoder.issue_dispatch_seq(dummy_request)
         for socket in send_sockets:
             sock_send(socket, wrap_as_pickle(dummy_request))
 
@@ -623,6 +624,7 @@ async def health_generate():
                 req_id=req_id,
                 num_parts=1,
                 part_idx=0,
+                dispatch_seq=dummy_request.get("dispatch_seq"),
             )
         )
         drain_task = asyncio.create_task(
