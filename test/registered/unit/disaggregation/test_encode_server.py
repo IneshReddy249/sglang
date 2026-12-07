@@ -20,7 +20,10 @@ from sglang.srt.disaggregation.encoder.preprocessor import (
     EncoderPreprocessResult,
     preprocess_images_on_device,
 )
-from sglang.srt.disaggregation.encoder.receiver import EmbeddingData
+from sglang.srt.disaggregation.encoder.receiver import (
+    EmbeddingData,
+    EncoderBootstrapServer,
+)
 from sglang.srt.disaggregation.encoder.runtime import (
     _DP_RELEASE_AFTER_ENCODE,
     DPDispatcher,
@@ -554,6 +557,47 @@ class TestEncoderPreprocessingConfigCheck(CustomTestCase):
         self.assertIn("max_pixels", rejected.body.decode())
         dispatcher.dispatch.assert_not_awaited()
         self.assertEqual(send(encoder_config).status_code, 200)
+
+
+class TestEncoderBootstrapHealthCheck(CustomTestCase):
+    @staticmethod
+    def _probe_rounds(healthy, rounds=4):
+        """Run the health loop until every URL was probed ``rounds`` times."""
+        server = EncoderBootstrapServer.__new__(EncoderBootstrapServer)
+        server._urls = ["http://e0", "http://e1"]
+        server._lock = threading.Lock()
+        server._health_check_interval = 0
+        server._health_check_timeout = 1
+        server._evicted_ttl = 0
+        server._health_fail_threshold = 3
+        server._health_fail_counts = {}
+        server._evicted_urls = {}
+        probes = []
+
+        async def probe(session, url):
+            probes.append(url)
+            return url in healthy
+
+        async def run():
+            server._probe = probe
+            task = asyncio.create_task(server._health_check_loop())
+            while len(probes) < rounds * 2:
+                await asyncio.sleep(0)
+            task.cancel()
+
+        asyncio.run(run())
+        return server
+
+    def test_encoders_failing_together_stay_registered(self):
+        """When every encoder misses its health checks at once (a stall shared
+        with this server, such as a host-wide GPU driver stall), they stay
+        registered instead of all being evicted, which would fail every request."""
+        server = self._probe_rounds(healthy=set())
+        self.assertEqual(server.list_urls(), ["http://e0", "http://e1"])
+
+    def test_a_failing_encoder_is_evicted_while_another_answers(self):
+        server = self._probe_rounds(healthy={"http://e1"})
+        self.assertEqual(server.list_urls(), ["http://e1"])
 
 
 def _image_request(req_id):

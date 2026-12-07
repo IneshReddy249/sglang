@@ -316,6 +316,14 @@ class EncoderBootstrapServer:
                     )
                 evicted, revived = [], []
                 with self._lock:
+                    # Encoders all failing together means a stall shared with this
+                    # server; evicting them all would fail every request. The
+                    # dispatcher still evicts an encoder it cannot reach.
+                    keep_all = all(
+                        ok is not True
+                        for url, ok in zip(candidates, results)
+                        if url in self._urls
+                    )
                     for url, ok in zip(candidates, results):
                         if ok is True:
                             self._health_fail_counts.pop(url, None)
@@ -329,7 +337,12 @@ class EncoderBootstrapServer:
                                 continue
                             count = self._health_fail_counts.get(url, 0) + 1
                             self._health_fail_counts[url] = count
-                            if count >= self._health_fail_threshold:
+                            if count == self._health_fail_threshold and keep_all:
+                                logger.warning(
+                                    f"Every encoder failed {count} consecutive "
+                                    f"health checks; keeping {url} registered"
+                                )
+                            if count >= self._health_fail_threshold and not keep_all:
                                 if url in self._urls:
                                     self._urls.remove(url)
                                 self._evicted_urls[url] = now
