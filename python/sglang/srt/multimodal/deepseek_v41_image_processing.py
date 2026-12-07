@@ -16,7 +16,6 @@ from functools import lru_cache, partial
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 from PIL import Image
 
 from sglang.srt.environ import envs
@@ -43,24 +42,26 @@ def _gpu_jpeg_decoder_available() -> bool:
 
 
 def gpu_preprocessing_mode() -> str:
-    """``jpeg``: JPEGs decode and resize on the GPU, other images on the CPU;
-    ``all``: every image resizes on the GPU; ``cpu``: none do (exact PIL).
-    Colocated serving and EPD encoders share it, so their embeddings agree."""
-    if get_mm().image_processor_backend == "pil":
+    """``gpu``: every image resizes on the GPU, bit for bit as the CPU path does;
+    ``cpu``: none do. Colocated serving and EPD encoders share it."""
+    if get_mm().image_processor_backend == "pil" or not is_cuda():
         return "cpu"
     if envs.SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU.is_set():
-        return "all" if envs.SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU.get() else "cpu"
-    if get_exec().deterministic.enable_deterministic_inference or not is_cuda():
+        return "gpu" if envs.SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU.get() else "cpu"
+    if get_exec().deterministic.enable_deterministic_inference:
         return "cpu"
+    return "gpu"
+
+
+def gpu_image_decode_mode(mode: str):
+    """How ``load_image`` decodes: JPEGs with nvJPEG in ``gpu`` mode when
+    nvImageCodec is installed (within one level of PIL), otherwise PIL."""
+    if mode != "gpu":
+        return False
     if not _gpu_jpeg_decoder_available():
-        logger.info("nvImageCodec is not installed; V4.1 images preprocess on the CPU")
-        return "cpu"
-    return "jpeg"
-
-
-def preprocess_on_gpu(image, mode: str) -> bool:
-    """A GPU-decoded JPEG (a tensor) always continues on the GPU."""
-    return isinstance(image, torch.Tensor) or mode == "all"
+        logger.info("nvImageCodec is not installed; V4.1 decodes JPEGs with PIL")
+        return False
+    return GPU_IMAGE_DECODE
 
 
 def num_image_tokens(n_llm_h: int, n_llm_w: int) -> int:
@@ -241,32 +242,44 @@ def prepare_image_gpu(image, args):
     return torch.from_numpy(pixels).permute(2, 0, 1).contiguous(), plan, lh, lw
 
 
-def materialize_image_gpu(pixels: torch.Tensor, plan: dict) -> torch.Tensor:
-    """Resize, pad, normalize and patchify on the input tensor's device."""
-    x = pixels.unsqueeze(0).float()
-    target = (plan["resize_h"], plan["resize_w"])
-    # PIL resizes separably, rounding and clamping to uint8 after each pass;
-    # fusing the two passes into one float resize diverges on high-contrast images.
-    for size in ((x.shape[-2], target[1]), target):
-        if x.shape[-2:] != size:
-            # The contiguous antialiased resize can read incorrect values
-            # when resizing a single column. Use the channels-last path there.
-            if x.shape[-1] == 1:
-                x = x.to(memory_format=torch.channels_last)
-            x = (
-                F.interpolate(
-                    x, size=size, mode="bicubic", align_corners=False, antialias=True
-                )
-                .round()
-                .clamp_(0, 255)
-            )
-    top, left = plan["top"], plan["left"]
-    x = F.pad(
-        x,
-        (left, plan["width"] - target[1] - left, top, plan["height"] - target[0] - top),
-        value=127,
+@lru_cache(maxsize=1)
+def _normalize_table() -> torch.Tensor:
+    # The CPU path's float32 ops per pixel value; CUDA divides by a scalar
+    # through its reciprocal, which can land one BF16 step away.
+    table = ((torch.arange(256, dtype=torch.float32) / 255 - 0.5) / 0.5).to(
+        torch.bfloat16
     )
-    x = ((x / 255 - 0.5) / 0.5).to(torch.bfloat16)
+    return table.pin_memory() if torch.cuda.is_available() else table
+
+
+def _resize_like_pil(pixels: torch.Tensor, height: int, width: int) -> torch.Tensor:
+    """CHW uint8 to HWC uint8, resized as Pillow's bicubic does, bit for bit."""
+    hwc = pixels.permute(1, 2, 0)
+    if pixels.is_cuda:
+        from sglang.kernels.ops.mm.process import resize_rgb
+
+        return resize_rgb(hwc, height, width, filter="bicubic", reference="pillow")
+    image = Image.fromarray(hwc.contiguous().numpy())
+    image = image.resize((width, height), resample=Image.Resampling.BICUBIC)
+    return torch.from_numpy(np.array(image))
+
+
+def materialize_image_gpu(pixels: torch.Tensor, plan: dict) -> torch.Tensor:
+    """Resize, pad, normalize and patchify on the input tensor's device, bit for
+    bit as ``patchify_image`` does on the CPU."""
+    height, width = plan["height"], plan["width"]
+    resize_h, resize_w = plan["resize_h"], plan["resize_w"]
+    resized = _resize_like_pil(pixels, resize_h, resize_w)
+    if (resize_h, resize_w) == (height, width):
+        canvas = resized
+    else:
+        canvas = torch.full(
+            (height, width, 3), 127, dtype=torch.uint8, device=pixels.device
+        )
+        top, left = plan["top"], plan["left"]
+        canvas[top : top + resize_h, left : left + resize_w] = resized
+    table = _normalize_table().to(pixels.device, non_blocking=True)
+    x = table[canvas.permute(2, 0, 1).long()]
     p = plan["patch_size"]
-    h, w = plan["height"] // p, plan["width"] // p
+    h, w = height // p, width // p
     return x.reshape(3, h, p, w, p).permute(1, 3, 0, 2, 4).reshape(h * w, 3, p, p)

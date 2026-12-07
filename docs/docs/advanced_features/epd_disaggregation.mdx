@@ -257,7 +257,7 @@ sgl-router \
 
 The encoder reads only the vision tower (0.9 GiB from two of the checkpoint's 48 shards) and fits on one GPU.
 
-With `nvidia-nvimgcodec-cu13` installed, DeepSeek-V4.1 decodes JPEGs with nvJPEG and resizes them on the GPU, in colocated serving and on the encoder alike; other formats, `--enable-deterministic-inference` and `--image-processor-backend pil` keep the CPU path.
+DeepSeek-V4.1 resizes every image on the GPU, bit for bit as its CPU path does, in colocated serving and on the encoder alike; with `nvidia-nvimgcodec-cu13` installed it also decodes JPEGs with nvJPEG there (within one level of PIL on a few pixels). `--enable-deterministic-inference` and `--image-processor-backend pil` keep the CPU path.
 
 ```bash Command
 # encoder

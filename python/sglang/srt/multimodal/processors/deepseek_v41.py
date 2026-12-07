@@ -8,13 +8,12 @@ import torch
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
 from sglang.srt.multimodal.deepseek_v41_image_processing import (
-    GPU_IMAGE_DECODE,
     GPU_PLAN_KEY,
+    gpu_image_decode_mode,
     gpu_preprocessing_mode,
     image_token_types,
     num_image_tokens,
     prepare_image_gpu,
-    preprocess_on_gpu,
     select_cpu_patchify,
 )
 from sglang.srt.multimodal.modality import Modality
@@ -41,9 +40,7 @@ class DeepseekV41ImageProcessor(BaseMultimodalProcessor):
             get_mm().image_processor_backend
         )
         # Image loading is a classmethod, so the decode mode is a class attribute.
-        type(self).gpu_image_decode = (
-            GPU_IMAGE_DECODE if self.gpu_preprocessing != "cpu" else False
-        )
+        type(self).gpu_image_decode = gpu_image_decode_mode(self.gpu_preprocessing)
         super().__init__(hf_config, server_args, _processor, *args, **kwargs)
         self.image_token_id = hf_config.image_token_id
         self.mm_tokens = MultimodalSpecialTokens(
@@ -126,7 +123,7 @@ class DeepseekV41ImageProcessor(BaseMultimodalProcessor):
                 continue
             image = next(images)
             plan = None
-            if preprocess_on_gpu(image, self.gpu_preprocessing):
+            if self.gpu_preprocessing == "gpu":
                 patches, plan, lh, lw = await asyncio.to_thread(
                     prepare_image_gpu, image, self.hf_config
                 )

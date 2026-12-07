@@ -2315,7 +2315,7 @@ MPS and does not read them.
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Run the EPD encoder's image processor on the GPU. When unset, the encoder preprocesses where colocated serving does (the GPU for a fast Hugging Face image processor; DeepSeek-V4.1 decodes and resizes JPEGs on the GPU when nvImageCodec is installed), so both produce the same embeddings. For DeepSeek-V4.1 it also applies to colocated serving: <code>1</code> resizes every image on the GPU, <code>0</code> keeps the CPU path.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Run the EPD encoder's image processor on the GPU. When unset, the encoder preprocesses where colocated serving does (the GPU for a fast Hugging Face image processor and for DeepSeek-V4.1), so both produce the same embeddings. For DeepSeek-V4.1 it also applies to colocated serving: <code>0</code> keeps the CPU path, whose patches the GPU path matches bit for bit.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>unset</td>
     </tr>
     <tr>
