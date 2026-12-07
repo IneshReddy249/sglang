@@ -218,6 +218,7 @@ class MultimodalProcessorMixin:
                     data,
                     cls.gpu_image_decode,
                     apply_exif_orientation=cls.apply_exif_orientation,
+                    rgb=discard_alpha_channel and not cls.smart_rgb_conversion,
                 )
                 if isinstance(img, torch.Tensor):
                     return img  # JPEG already decoded to a device tensor

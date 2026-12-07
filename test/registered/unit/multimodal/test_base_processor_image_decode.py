@@ -15,6 +15,7 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 import asyncio
 import concurrent.futures
+import importlib.util
 import io
 import sys
 import types
@@ -24,7 +25,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 import requests
 import torch
-from PIL import ExifTags, Image, ImageOps
+from PIL import ExifTags, Image, ImageCms, ImageOps
 
 from sglang.srt.multimodal import media_io
 from sglang.srt.multimodal.modality import Modality
@@ -290,6 +291,49 @@ class TestExifOrientation(CustomTestCase):
         ):
             image, _ = media_io.load_image(data, gpu_image_decode=False)
         self.assertEqual(image.size, (16, 8))
+
+
+class TestPngRgbDecode(CustomTestCase):
+    @staticmethod
+    def _png(image, **save_args):
+        buffer = io.BytesIO()
+        image.save(buffer, format="PNG", **save_args)
+        return buffer.getvalue()
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("cv2"), "needs opencv-python-headless"
+    )
+    def test_fast_png_decode_matches_pil_rgb_conversion(self):
+        """An 8-bit PNG decoded straight to RGB has the pixels PIL's
+        convert("RGB") gives, in every color type; PNGs where the two could
+        differ (16-bit, EXIF orientation) are left to PIL."""
+        rng = np.random.default_rng(0)
+        rgba = Image.fromarray(rng.integers(0, 256, (37, 53, 4), dtype=np.uint8))
+        icc = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+        cases = {
+            "RGB": self._png(rgba.convert("RGB")),
+            "RGBA": self._png(rgba),
+            "L": self._png(rgba.convert("L")),
+            "LA": self._png(rgba.convert("LA")),
+            "P": self._png(rgba.convert("RGB").quantize(64)),
+            "P with transparency": self._png(rgba.convert("P"), transparency=3),
+            "interlaced": self._png(rgba, interlace=1),
+            "ICC profile": self._png(rgba, icc_profile=icc),
+        }
+        for name, data in cases.items():
+            with self.subTest(name):
+                decoded = media_io.decode_png_rgb(data)
+                expected = Image.open(io.BytesIO(data)).convert("RGB")
+                self.assertEqual(decoded.mode, "RGB")
+                np.testing.assert_array_equal(np.asarray(decoded), np.asarray(expected))
+        exif = Image.Exif()
+        exif[ExifTags.Base.Orientation] = 6
+        for name, data in {
+            "16-bit": self._png(Image.fromarray(np.full((4, 4), 4000, np.uint16))),
+            "EXIF": self._png(rgba, exif=exif.tobytes()),
+        }.items():
+            with self.subTest(name):
+                self.assertIsNone(media_io.decode_png_rgb(data))
 
 
 if __name__ == "__main__":

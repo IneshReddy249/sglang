@@ -962,11 +962,55 @@ def _warn_gpu_jpeg_fallback(error: str) -> None:
     )
 
 
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+
+def decode_png_rgb(image_bytes: bytes) -> Optional[Image.Image]:
+    """An 8-bit PNG decoded to RGB with OpenCV, which releases the GIL while it
+    decodes, pixel for pixel as PIL's ``convert("RGB")``; None for PNGs where they
+    could differ (other bit depths, EXIF orientation, past PIL's pixel limit) or
+    without OpenCV."""
+    if not image_bytes.startswith(_PNG_SIGNATURE):
+        return None
+    try:
+        import cv2
+    except ImportError:
+        return None
+    chunks, offset, bit_depth, pixels = [image_bytes[:8]], 8, None, 0
+    while offset + 12 <= len(image_bytes):
+        end = offset + 12 + int.from_bytes(image_bytes[offset : offset + 4], "big")
+        kind = image_bytes[offset + 4 : offset + 8]
+        if kind == b"IHDR":
+            width = int.from_bytes(image_bytes[offset + 8 : offset + 12], "big")
+            height = int.from_bytes(image_bytes[offset + 12 : offset + 16], "big")
+            bit_depth, pixels = image_bytes[offset + 16], width * height
+        elif kind == b"eXIf" or (
+            kind in (b"tEXt", b"zTXt", b"iTXt")
+            and b"Raw profile type exif" in image_bytes[offset:end]
+        ):
+            return None
+        # PIL ignores the ICC profile in convert("RGB"); OpenCV warns on some.
+        if kind != b"iCCP":
+            chunks.append(image_bytes[offset:end])
+        offset = end
+    # PIL warns about or refuses images past its decompression-bomb limit.
+    if bit_depth != 8 or (Image.MAX_IMAGE_PIXELS and pixels > Image.MAX_IMAGE_PIXELS):
+        return None
+    bgr = cv2.imdecode(
+        np.frombuffer(b"".join(chunks), np.uint8),
+        cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION,
+    )
+    if bgr is None:
+        return None
+    return Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+
+
 def _load_image(
     image_bytes: bytes = b"",
     image_file: str = "",
     gpu_image_decode: GPUImageDecodeMode = True,
     apply_exif_orientation: bool = True,
+    rgb: bool = False,
 ) -> Union[torch.Tensor, Image.Image]:
     """
     Try device JPEG decoding and return a torch device tensor,
@@ -1005,6 +1049,8 @@ def _load_image(
         image_tensor = decode_jpeg_with_dvpp(image_bytes)
         if image_tensor is not None:
             return image_tensor
+    if rgb and (image := decode_png_rgb(image_bytes)) is not None:
+        return image
     try:
         image = Image.open(BytesIO(image_bytes))
     except (OSError, SyntaxError) as e:
@@ -1045,12 +1091,14 @@ def load_image(
     image_file: Union[Image.Image, str, ImageData, bytes],
     gpu_image_decode: GPUImageDecodeMode = True,
     apply_exif_orientation: bool = True,
+    rgb: bool = False,
 ) -> tuple[Union[torch.Tensor, Image.Image], Optional[tuple[int, int]]]:
     """
     Load image from multiple input formats, including:
     ImageData, PIL Image, bytes, URL, file path, or base64 string.
     With ``apply_exif_orientation=False``, images keep their stored orientation
-    and the EXIF Orientation tag is ignored.
+    and the EXIF Orientation tag is ignored. ``rgb=True`` lets a PNG decode
+    straight to RGB, for callers that convert it to RGB anyway.
     """
     if isinstance(image_file, ImageData):
         image_file = image_file.url
@@ -1068,18 +1116,21 @@ def load_image(
             image_bytes=image_file,
             gpu_image_decode=gpu_image_decode,
             apply_exif_orientation=apply_exif_orientation,
+            rgb=rgb,
         )
     elif isinstance(image_file, str) and image_file.startswith(("http://", "https://")):
         image = _load_image(
             image_file=image_file,
             gpu_image_decode=gpu_image_decode,
             apply_exif_orientation=apply_exif_orientation,
+            rgb=rgb,
         )
     elif isinstance(image_file, str) and image_file.startswith("file://"):
         image = _load_image(
             image_file=unquote(urlparse(image_file).path),
             gpu_image_decode=gpu_image_decode,
             apply_exif_orientation=apply_exif_orientation,
+            rgb=rgb,
         )
     elif isinstance(image_file, str) and image_file.lower().endswith(
         image_extension_names
@@ -1088,12 +1139,14 @@ def load_image(
             image_file=image_file,
             gpu_image_decode=gpu_image_decode,
             apply_exif_orientation=apply_exif_orientation,
+            rgb=rgb,
         )
     elif isinstance(image_file, str) and image_file.startswith("data:"):
         image = _load_image(
             image_file=image_file,
             gpu_image_decode=gpu_image_decode,
             apply_exif_orientation=apply_exif_orientation,
+            rgb=rgb,
         )
     elif isinstance(
         image_file, str
@@ -1102,6 +1155,7 @@ def load_image(
             image_file=image_file,
             gpu_image_decode=gpu_image_decode,
             apply_exif_orientation=apply_exif_orientation,
+            rgb=rgb,
         )
     else:
         raise ValueError(f"Invalid image: {image_file}")

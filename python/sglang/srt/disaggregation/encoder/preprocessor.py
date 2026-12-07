@@ -406,6 +406,7 @@ class EncoderPreprocessor:
                         apply_exif_orientation=(
                             self.encoder_media_processor_config.apply_exif_orientation
                         ),
+                        rgb=discard_alpha_channel,
                     )
                 if (
                     discard_alpha_channel
