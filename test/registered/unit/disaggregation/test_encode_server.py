@@ -566,6 +566,52 @@ class TestEncoderPreprocessDevice(CustomTestCase):
             with envs.SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU.override(False):
                 self.assertFalse(preprocess_images_on_device(processor, None))
 
+    def test_qwen_images_take_the_bit_exact_gpu_path_of_colocated_serving(self):
+        """Colocated Qwen-VL serving resizes images with the bit-exact GPU kernel;
+        the encoder does too, so EPD and colocated embeddings stay equal."""
+        from transformers import Qwen2VLImageProcessor
+
+        from sglang.srt.multimodal.qwen_vl_exact_image_preprocess import (
+            ExactGpuQwen2VLImageProcessor,
+        )
+        from sglang.srt.runtime_context import publish, reset_context
+        from sglang.srt.server_args import ServerArgs
+
+        def load(preprocessor, server_args):
+            preprocessor.image_processor = Qwen2VLImageProcessor()
+            preprocessor.video_processor = preprocessor.audio_processor = None
+
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(ServerArgs(model_path="dummy"), role="encoder")
+        for arch, exact in (
+            ("Qwen3_5ForConditionalGeneration", True),
+            ("Glm4vForConditionalGeneration", False),
+        ):
+            config = SimpleNamespace(architectures=[arch], model_type="test")
+            with (
+                self.subTest(arch=arch),
+                patch.object(EncoderPreprocessor, "_load_mm_processor", load),
+                patch.object(
+                    encoder_preprocessor.current_platform,
+                    "is_cuda_alike",
+                    return_value=True,
+                ),
+            ):
+                preprocessor = EncoderPreprocessor(
+                    server_args=None,
+                    model_config=SimpleNamespace(hf_config=config),
+                    encoder_media_processor_config=EncoderMediaProcessorConfig(),
+                )
+                self.assertEqual(
+                    isinstance(
+                        preprocessor.image_processor, ExactGpuQwen2VLImageProcessor
+                    ),
+                    exact,
+                )
+                preprocessor.preproc_executor.shutdown()
+                preprocessor.io_executor.shutdown()
+
     def test_a_model_hook_preprocesses_where_its_model_says(self):
         """A model with its own preprocessing hook declares where colocated
         serving runs it; the environment variable still overrides."""

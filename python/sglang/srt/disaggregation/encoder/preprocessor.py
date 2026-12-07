@@ -48,7 +48,13 @@ from sglang.srt.multimodal.processors.glm4v import (
     preprocess_video_frames_sync,
     split_glm_video_items,
 )
-from sglang.srt.multimodal.processors.qwen_vl import preprocess_video
+from sglang.srt.multimodal.processors.qwen_vl import (
+    QwenVLImageProcessor,
+    preprocess_video,
+)
+from sglang.srt.multimodal.qwen_vl_exact_image_preprocess import (
+    exact_gpu_image_processor,
+)
 from sglang.srt.multimodal.qwen_vl_media_processing import (
     _get_processor_video_config,
 )
@@ -111,6 +117,13 @@ def bind_thread_to_device(device: str, gpu_id: Optional[int]) -> None:
     """Executor initializer: new threads start on device 0."""
     if gpu_id is not None and device != "cpu":
         torch.get_device_module(device).set_device(gpu_id)
+
+
+def uses_qwen_vl_processor(hf_config) -> bool:
+    """Whether colocated serving preprocesses this model with QwenVLImageProcessor."""
+    return hf_config.architectures[0] in {
+        model.__name__ for model in QwenVLImageProcessor.models
+    }
 
 
 def preprocess_images_on_device(
@@ -179,6 +192,11 @@ class EncoderPreprocessor:
             )
             and get_mm().image_processor_backend != "pil"
         )
+        if self.use_image_processor_gpu and uses_qwen_vl_processor(
+            model_config.hf_config
+        ):
+            # Colocated serving resizes through the bit-exact GPU path.
+            self.image_processor = exact_gpu_image_processor(self.image_processor)
         # Colocated Qwen-VL serving decodes videos on the GPU and preprocesses
         # them where its image processor runs.
         self.decode_videos_on_device = "qwen" in self.model_type and (

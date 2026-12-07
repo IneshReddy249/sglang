@@ -154,16 +154,26 @@ class ExactGpuQwen2VLImageProcessor(Qwen2VLImageProcessor):
         )
 
 
+def exact_gpu_image_processor(image_processor):
+    """A shallow copy of an HF image processor that runs the exact CUDA path.
+
+    Only the exact HF class qualifies: a subclass may change resize or patchify.
+    """
+    if type(image_processor) is not Qwen2VLImageProcessor:
+        return image_processor
+    image_processor = copy.copy(image_processor)
+    image_processor.__class__ = ExactGpuQwen2VLImageProcessor
+    return image_processor
+
+
 def with_exact_gpu_image_preprocess(processor):
     """A shallow copy of an HF processor whose image processor runs the exact CUDA path.
 
-    Only the exact HF class qualifies: a subclass may change resize or patchify.
     The shared processor keeps its class, which other consumers match by name.
     """
-    if type(processor.image_processor) is not Qwen2VLImageProcessor:
+    image_processor = exact_gpu_image_processor(processor.image_processor)
+    if image_processor is processor.image_processor:
         return processor
-    image_processor = copy.copy(processor.image_processor)
-    image_processor.__class__ = ExactGpuQwen2VLImageProcessor
     processor = copy.copy(processor)
     processor.image_processor = image_processor
     return processor
