@@ -41,6 +41,7 @@ from sglang.srt.managers.io_struct import (
 from sglang.srt.managers.multimodal_processor import get_mm_processor, import_processors
 from sglang.srt.mem_cache.events import attach_mm_routing_labels
 from sglang.srt.multimodal.cache import media_preprocess_kwargs
+from sglang.srt.multimodal.encoder_preprocessing import preprocessing_config
 from sglang.srt.multimodal.media_io import ImageData, VideoData
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.token_space_mm_process.registry import (
@@ -1959,6 +1960,7 @@ class MMReceiverBase(ABC):
         self.on_encoder_unreachable = on_encoder_unreachable
         self.recv_timeout = envs.SGLANG_ENCODER_RECV_TIMEOUT.get()
         self.host = get_local_ip_auto(get_serving().host)
+        self.preprocessing_config = preprocessing_config()
         # A scheduler-side receiver works across the ranks that share its
         # waiting queue; the tokenizer side has no placement.
         self.tp_group = queue_group(get_parallel()) if scheduler is not None else None
@@ -2798,6 +2800,7 @@ class MMReceiverHTTP(MMReceiverBase):
                         "prefill_host": self.host,
                         "embedding_port": embedding_port,
                         "time_stats_json": time_stats_json,
+                        "preprocessing_config": self.preprocessing_config,
                     }
                 )
                 cum_idx += 1

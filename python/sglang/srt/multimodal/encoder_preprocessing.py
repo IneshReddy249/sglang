@@ -1,5 +1,6 @@
 import hashlib
 import inspect
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Protocol, Sequence, runtime_checkable
@@ -8,6 +9,7 @@ import numpy as np
 import torch
 
 from sglang.srt.managers.req_types import MultimodalDataItem
+from sglang.srt.runtime_context import get_mm
 
 LOCAL_PREPROCESSED_KEY = "encoder_local_preprocessed"
 
@@ -26,6 +28,38 @@ class EncoderMediaProcessorConfig:
     # Where the model's own image preprocessing runs when
     # SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU is unset; None keeps the CPU.
     preprocess_on_device: bool | None = None
+
+
+def preprocessing_config() -> dict:
+    """The serving settings that change what an EPD encoder computes. A language
+    server sends its own with each encode request; the encoder refuses others."""
+    mm = get_mm()
+    return {
+        "mm_process_config": mm.mm_process_config or {},
+        "image_processor_backend": mm.image_processor_backend,
+    }
+
+
+def preprocessing_config_mismatch(encoder: Mapping, language: Mapping) -> str | None:
+    """Why the two preprocessing configs disagree, or None when they agree."""
+
+    def canonical(value):
+        return json.dumps(value, sort_keys=True, default=str)
+
+    differing = [
+        f"{key} is {encoder.get(key)!r} on the encoder and "
+        f"{language.get(key)!r} on the language server"
+        for key in sorted(encoder.keys() | language.keys())
+        if canonical(encoder.get(key)) != canonical(language.get(key))
+    ]
+    if not differing:
+        return None
+    return (
+        "The encoder preprocesses media differently from the language server: "
+        + "; ".join(differing)
+        + ". Start both with the same --mm-process-config and "
+        "--image-processor-backend."
+    )
 
 
 @runtime_checkable

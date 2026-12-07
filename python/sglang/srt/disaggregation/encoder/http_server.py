@@ -47,6 +47,10 @@ from sglang.srt.managers.io_struct import (
     sock_send,
     wrap_as_pickle,
 )
+from sglang.srt.multimodal.encoder_preprocessing import (
+    preprocessing_config,
+    preprocessing_config_mismatch,
+)
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.observability.trace import fastapi_telemetry_disabled_kwargs
 from sglang.srt.runtime_context import (
@@ -69,6 +73,7 @@ HEALTH_CHECK_TIMEOUT = 30
 MINIMUM_WAV_SILENCE_BASE64 = "UklGRmQBAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YUABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
 
 encoder: Optional[MMEncoder] = None
+encoder_preprocessing_config: Optional[dict] = None
 send_sockets: List[zmq.Socket] = []
 encoder_scheduler: Optional[EncoderScheduler] = None
 local_runtime: Optional[EncoderRuntime] = None
@@ -201,9 +206,11 @@ def _unregister_encoder_url_from_bootstrap():
 
 def launch_server(server_args: ServerArgs):
     global dp_dispatcher, encoder, encoder_scheduler, local_runtime, send_sockets
+    global encoder_preprocessing_config
 
     configure_logger(server_args, prefix=" encode_server")
     publish(server_args, role="encoder")
+    encoder_preprocessing_config = preprocessing_config()
     if get_parallel().num_dp_ranks > 1:
         dp_dispatcher = launch_dp_runtime(server_args)
         # runtime initializes multiprocess metrics before spawning;
@@ -280,7 +287,14 @@ async def _drain_health_encode(
 
 @app.post("/encode")
 async def handle_encode_request(request: dict):
-    if err := validate_encode_request(request):
+    err = validate_encode_request(request)
+    language_config = request.pop("preprocessing_config", None)
+    # Language servers that predate the check send no config.
+    if err is None and None not in (language_config, encoder_preprocessing_config):
+        err = preprocessing_config_mismatch(
+            encoder_preprocessing_config, language_config
+        )
+    if err:
         return ORJSONResponse(
             status_code=HTTPStatus.BAD_REQUEST,
             content={

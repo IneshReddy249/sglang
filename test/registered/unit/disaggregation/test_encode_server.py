@@ -521,6 +521,41 @@ class TestEncoderMediaConfig(CustomTestCase):
         self.assertNotIn("fps", kwargs)
 
 
+class TestEncoderPreprocessingConfigCheck(CustomTestCase):
+    def test_encoder_refuses_a_language_server_with_another_config(self):
+        """An encode request from a language server whose --mm-process-config
+        differs from the encoder's fails with an error naming the setting,
+        instead of being preprocessed with the encoder's config."""
+        from sglang.srt.disaggregation.encoder import http_server
+
+        encoder_config = {
+            "mm_process_config": {"image": {"max_pixels": 200704}},
+            "image_processor_backend": "auto",
+        }
+        dispatcher = SimpleNamespace(
+            dispatch=AsyncMock(return_value={"content": {"ok": True}})
+        )
+
+        def send(language_config):
+            request = {**_image_request("r"), "preprocessing_config": language_config}
+            with (
+                patch.object(
+                    http_server,
+                    "encoder_preprocessing_config",
+                    encoder_config,
+                    create=True,
+                ),
+                patch.object(http_server, "dp_dispatcher", dispatcher),
+            ):
+                return asyncio.run(http_server.handle_encode_request(request))
+
+        rejected = send({"mm_process_config": {}, "image_processor_backend": "auto"})
+        self.assertEqual(rejected.status_code, 400)
+        self.assertIn("max_pixels", rejected.body.decode())
+        dispatcher.dispatch.assert_not_awaited()
+        self.assertEqual(send(encoder_config).status_code, 200)
+
+
 def _image_request(req_id):
     return {
         "req_id": req_id,
