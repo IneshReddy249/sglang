@@ -480,6 +480,26 @@ class TestEncoderPreprocessDevice(CustomTestCase):
             self.assertFalse(preprocess_images_on_device(None, Mock(), on_device))
 
 
+class TestEncoderMediaConfig(CustomTestCase):
+    def test_mm_process_config_reaches_the_encoder_as_in_colocated_serving(self):
+        """--mm-process-config's image / video / audio settings reach the encoder's
+        processors as they reach colocated serving's, and the published config
+        is left as the user gave it."""
+        preprocessor = EncoderPreprocessor.__new__(EncoderPreprocessor)
+        preprocessor.model_type = "qwen3_vl"
+        preprocessor.use_image_processor_gpu = True
+        preprocessor.device = "cuda"
+        preprocessor.audio_processor = None
+        config = {"image": {"max_pixels": 200704}, "video": {"nframes": 8}}
+        preprocessor._build_vision_config(config)
+        self.assertEqual(preprocessor.vision_config["image"]["max_pixels"], 200704)
+        self.assertEqual(preprocessor.vision_config["video"]["nframes"], 8)
+        self.assertNotIn("fps", preprocessor.vision_config["video"])
+        self.assertEqual(
+            config, {"image": {"max_pixels": 200704}, "video": {"nframes": 8}}
+        )
+
+
 def _image_request(req_id):
     return {
         "req_id": req_id,

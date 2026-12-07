@@ -262,21 +262,32 @@ class EncoderPreprocessor:
     # ------------------------------------------------------------------
 
     def _build_vision_config(self, mm_process_config):
-        self.vision_config = (
-            mm_process_config.get("vision_config", {})
-            if mm_process_config is not None
-            else {}
-        )
+        # Colocated serving reads the top-level image / video / audio keys;
+        # "vision_config" is the older encoder-only spelling. Copies, so the
+        # published config stays as the user gave it.
+        mm_process_config = mm_process_config or {}
+        legacy = mm_process_config.get("vision_config", {})
+        self.vision_config = {
+            **legacy,
+            **{
+                modality: {
+                    **legacy.get(modality, {}),
+                    **mm_process_config.get(modality, {}),
+                }
+                for modality in ("image", "video", "audio")
+            },
+        }
         for modality_str in ["image", "video", "audio"]:
-            if not self.vision_config.get(modality_str, None):
-                self.vision_config[modality_str] = {}
             if self.use_image_processor_gpu:
                 self.vision_config[modality_str]["device"] = self.device
 
             if modality_str == "video":
                 # GLM reads its own defaults from the HF video processor
                 # (max_frames=2048); applying the Qwen values here would clobber them.
-                if "glm" not in self.model_type:
+                if (
+                    "glm" not in self.model_type
+                    and "nframes" not in self.vision_config["video"]
+                ):
                     video_defaults = {"fps": 2.0, "max_frames": 768, "min_frames": 4}
                     for k, v in video_defaults.items():
                         self.vision_config["video"].setdefault(k, v)
