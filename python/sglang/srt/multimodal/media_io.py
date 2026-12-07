@@ -982,7 +982,9 @@ def _load_image(
                     decode_jpeg_with_fancy_upsampling,
                 )
 
-                return decode_jpeg_with_fancy_upsampling(image_bytes)
+                return decode_jpeg_with_fancy_upsampling(
+                    image_bytes, apply_exif_orientation
+                )
             # torchcodec always applies the EXIF orientation, so opting out of
             # it means decoding with PIL.
             if apply_exif_orientation:

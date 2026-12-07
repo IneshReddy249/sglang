@@ -21,10 +21,13 @@ class _NvJpegDecoderPool:
 
         self._nvimgcodec = nvimgcodec
         self._device_id = device_id
-        self._decode_params = nvimgcodec.DecodeParams(
-            sample_format=nvimgcodec.SampleFormat.P_RGB,
-            apply_exif_orientation=False,
-        )
+        self._decode_params = {
+            apply: nvimgcodec.DecodeParams(
+                sample_format=nvimgcodec.SampleFormat.P_RGB,
+                apply_exif_orientation=apply,
+            )
+            for apply in (False, True)
+        }
         self._decoders = queue.LifoQueue(maxsize=_DECODER_POOL_SIZE)
         self._created = 0
         self._create_lock = threading.Lock()
@@ -49,14 +52,14 @@ class _NvJpegDecoderPool:
 
         return self._decoders.get()
 
-    def decode(self, image_bytes: bytes) -> torch.Tensor:
+    def decode(self, image_bytes: bytes, apply_exif_orientation: bool) -> torch.Tensor:
         decoder, stream = self._acquire()
         try:
             consumer = torch.cuda.current_stream(self._device_id)
             with torch.cuda.stream(stream):
                 image = decoder.decode(
                     image_bytes,
-                    params=self._decode_params,
+                    params=self._decode_params[apply_exif_orientation],
                     cuda_stream=stream.cuda_stream,
                 )
                 if image is None:
@@ -79,8 +82,11 @@ def _get_decoder_pool(device_id: int) -> _NvJpegDecoderPool:
     return _NvJpegDecoderPool(device_id)
 
 
-def decode_jpeg_with_fancy_upsampling(image_bytes: bytes) -> torch.Tensor:
-    """Decode a JPEG to contiguous CHW RGB uint8 on the current CUDA device.
+def decode_jpeg_with_fancy_upsampling(
+    image_bytes: bytes, apply_exif_orientation: bool = True
+) -> torch.Tensor:
+    """Decode a JPEG to contiguous CHW RGB uint8 on the current CUDA device,
+    turned upright by its EXIF orientation unless ``apply_exif_orientation`` is off.
 
     torchcodec's CUDA JPEG decoder creates nvJPEG with its default flags,
     which use nearest-neighbor chroma upsampling. nvImageCodec exposes nvJPEG's
@@ -89,7 +95,7 @@ def decode_jpeg_with_fancy_upsampling(image_bytes: bytes) -> torch.Tensor:
     queued on it, as with any PyTorch tensor.
     """
     device_id = torch.cuda.current_device()
-    image = _get_decoder_pool(device_id).decode(image_bytes)
+    image = _get_decoder_pool(device_id).decode(image_bytes, apply_exif_orientation)
     if image.ndim != 3 or image.shape[0] != 3 or image.dtype != torch.uint8:
         raise RuntimeError(
             "nvImageCodec returned an invalid JPEG tensor: "
